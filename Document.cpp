@@ -8,6 +8,7 @@ namespace forma {
 Document::Document() = default;
 
 void Document::beginOp(const std::string& name) {
+    if (posing_ && opDepth_ == 0) exitPose();   // (an edit: on the model at rest)
     if (opDepth_++ > 0) return;
     undo_.emplace_back(name, state);
     if (undo_.size() > kMaxUndo) undo_.erase(undo_.begin());
@@ -73,6 +74,7 @@ void Document::cancelOp() {
 }
 
 bool Document::undo() {
+    if (posing_ && opDepth_ == 0) exitPose();
     if (undo_.empty() || opDepth_ > 0) return false;
     redo_.emplace_back(undo_.back().first, std::move(state));
     state = std::move(undo_.back().second);
@@ -86,6 +88,7 @@ bool Document::undo() {
 }
 
 bool Document::redo() {
+    if (posing_ && opDepth_ == 0) exitPose();
     if (redo_.empty() || opDepth_ > 0) return false;
     undo_.emplace_back(redo_.back().first, std::move(state));
     state = std::move(redo_.back().second);
@@ -133,6 +136,7 @@ void Document::clearHistory() {
 }
 
 void Document::reset() {
+    if (posing_) posing_ = false, poseTurns_.clear(), poseXf_.clear(), poseRest_ = ModelState();
     state = ModelState();
     selection.clear();
     filePath.clear();
@@ -201,7 +205,76 @@ void Document::validateSelection() {
     const auto& objs = state.objects;
     for (auto it = selection.objects.begin(); it != selection.objects.end();)
         it = (state.editing != kNone || *it < 0 || *it >= (Id)objs.size() || !objs[*it].alive) ? selection.objects.erase(it) : ++it;
+    const auto& bones = state.skeleton.bones;
+    for (auto it = selection.bones.begin(); it != selection.bones.end();)
+        it = (*it < 0 || *it >= (Id)bones.size() || !bones[*it].alive) ? selection.bones.erase(it) : ++it;
     if (!(before == selection)) notifySelection();
+}
+
+void Document::enterPose() {
+    if (posing_ || opDepth_ > 0 || state.skeleton.bones.empty()) return;
+    poseRest_ = state;
+    posing_ = true;
+    setPoseTurns(std::vector<Mat4>(state.skeleton.bones.size()));
+    if (onPoseChanged) onPoseChanged();
+}
+
+void Document::exitPose() {
+    if (!posing_) return;
+    posing_ = false;
+    const Selection sel = selection;
+    state = std::move(poseRest_);
+    poseRest_ = ModelState();
+    poseTurns_.clear(), poseXf_.clear();
+    state.mesh.markGeometryMoved();
+    for (ComponentDef& d : state.defs) d.mesh.markGeometryMoved();
+    selection = sel;
+    validateSelection();
+    if (onPoseChanged) onPoseChanged();
+    notifyChanged();
+}
+
+void Document::setPoseTurns(std::vector<Mat4> turns) {
+    if (!posing_) return;
+    const Skeleton& sk = poseRest_.skeleton;
+    turns.resize(sk.bones.size());
+    poseTurns_ = std::move(turns);
+    poseXf_ = sk.posedTurns(poseTurns_);
+    // the rest, bent: bound parts whole (their bone's matrix before their own), weighted vertices blended
+    ModelState st = poseRest_;
+    for (const BoneBinding& x : sk.bindings)
+        if (x.instance >= 0 && x.instance < (Id)st.instances.size() && x.bone >= 0 && x.bone < (Id)poseXf_.size())
+            st.instances[x.instance].xf = poseXf_[x.bone] * st.instances[x.instance].xf;
+    for (const VertexWeights& w : sk.weights) {
+        if (w.vertex < 0 || w.vertex >= (Id)st.mesh.vertices.size()) continue;
+        const Vec3 p0 = poseRest_.mesh.vertices[w.vertex].p;
+        Vec3 p;
+        float sum = 0;
+        for (int k = 0; k < 4; ++k)
+            if (w.bone[k] >= 0 && w.bone[k] < (Id)poseXf_.size() && w.weight[k] > 0) p = p + poseXf_[w.bone[k]].transformPoint(p0) * w.weight[k], sum += w.weight[k];
+        if (sum > 0) st.mesh.vertices[w.vertex].p = p / sum;
+    }
+    for (Id f = 0; f < (Id)st.mesh.faces.size(); ++f)
+        if (st.mesh.faces[f].alive) st.mesh.recomputeNormal(f);
+    const Selection sel = selection;
+    const Id editing = state.editing;
+    state = std::move(st);
+    state.editing = editing;
+    state.mesh.markGeometryMoved();
+    selection = sel;
+    notifyChanged();
+}
+
+Vec3 Document::boneHead(Id b) const {
+    const auto& bones = state.skeleton.bones;
+    if (b < 0 || b >= (Id)bones.size()) return {};
+    return posing_ && b < (Id)poseXf_.size() ? poseXf_[b].transformPoint(bones[b].head) : bones[b].head;
+}
+
+Vec3 Document::boneTail(Id b) const {
+    const auto& bones = state.skeleton.bones;
+    if (b < 0 || b >= (Id)bones.size()) return {};
+    return posing_ && b < (Id)poseXf_.size() ? poseXf_[b].transformPoint(bones[b].tail) : bones[b].tail;
 }
 
 } // namespace forma

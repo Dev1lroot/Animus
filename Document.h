@@ -4,6 +4,7 @@
 
 #include "Material.h"
 #include "Mesh.h"
+#include "Skeleton.h"
 #include "Timeline.h"
 #include "Units.h"
 
@@ -25,9 +26,10 @@ struct Selection {
     std::set<Id> faces, edges; // in the active mesh
     std::set<Id> instances;    // component instances, at the level being edited
     std::set<Id> objects;      // lights and cameras in the world
-    bool empty() const { return faces.empty() && edges.empty() && instances.empty() && objects.empty(); }
-    size_t count() const { return faces.size() + edges.size() + instances.size() + objects.size(); }
-    void clear() { faces.clear(); edges.clear(); instances.clear(); objects.clear(); }
+    std::set<Id> bones;        // bones of the skeleton (Move and Rotate move them; in Pose Mode, pose them)
+    bool empty() const { return faces.empty() && edges.empty() && instances.empty() && objects.empty() && bones.empty(); }
+    size_t count() const { return faces.size() + edges.size() + instances.size() + objects.size() + bones.size(); }
+    void clear() { faces.clear(); edges.clear(); instances.clear(); objects.clear(); bones.clear(); }
     bool operator==(const Selection&) const = default;
 };
 
@@ -122,6 +124,7 @@ struct ModelState {
     std::vector<Instance> instances;
     std::vector<SceneObject> objects;
     Timeline timeline; // the Animator's layers and keyframes
+    Skeleton skeleton; // bones (Skeleton.h): what the instances and loose vertices follow when posed
     // What a file format (a plugin) keeps with the whole model that Forma has
     // no place for: JSON text, saved with it (see ComponentDef::extra).
     std::string extra;
@@ -139,7 +142,9 @@ struct ModelState {
 };
 
 struct RenderStyle {
-    enum FaceStyle { Wireframe, HiddenLine, Shaded, ShadedTextures, Monochrome };
+    // BoneWeights: the bone picked (Bones panel, Bone or Weight Paint tool) as a heat map over what it moves:
+    // blue (none of it) .. green .. yellow .. red (all of it)
+    enum FaceStyle { Wireframe, HiddenLine, Shaded, ShadedTextures, Monochrome, BoneWeights };
     FaceStyle faceStyle = ShadedTextures;
     bool xray = false;
     bool edges = true;
@@ -214,6 +219,7 @@ public:
     bool undo();
     bool redo();
     bool canUndo() const { return !undo_.empty(); }
+    size_t undoStackSize() const { return undo_.size(); }
     bool canRedo() const { return !redo_.empty(); }
     std::string undoName() const { return undo_.empty() ? std::string() : undo_.back().first; }
     std::string redoName() const { return redo_.empty() ? std::string() : redo_.back().first; }
@@ -226,6 +232,22 @@ public:
     Id addObject(SceneObject o);
     void validateSelection();
 
+    // Pose Mode: the model as its bones pose it. The model at rest is kept aside (poseRest); each bone has a turn
+    // (in its own frame, after its rest: Skeleton::posedTurns), and what is shown (state) is the rest bent by them,
+    // parts bound to bones moved whole, weighted vertices blended. Nothing posed goes into the undo history or the
+    // file: any edit (beginOp), undo, redo, or leaving Pose Mode puts the model back at rest.
+    bool posing() const { return posing_; }
+    void enterPose();
+    void exitPose();
+    void setPoseTurns(std::vector<Mat4> turns);   // (one a bone; shown at once)
+    const std::vector<Mat4>& poseTurns() const { return poseTurns_; }
+    const std::vector<Mat4>& poseMatrices() const { return poseXf_; }   // each bone: rest -> posed (model coordinates)
+    const ModelState& poseRest() const { return poseRest_; }
+    // a bone's head and tail as shown (posed in Pose Mode, else at rest)
+    Vec3 boneHead(Id b) const;
+    Vec3 boneTail(Id b) const;
+    std::function<void()> onPoseChanged;   // (entered or left)
+
     // Change notification hooks (set by the UI).
     std::function<void()> onChanged;
     std::function<void()> onSelectionChanged;
@@ -236,6 +258,9 @@ private:
     void restored(); // after the state was replaced by an undo snapshot
     std::vector<std::pair<std::string, ModelState>> undo_, redo_;
     int opDepth_ = 0;
+    bool posing_ = false;
+    ModelState poseRest_;
+    std::vector<Mat4> poseTurns_, poseXf_;
     static constexpr size_t kMaxUndo = 200;
 };
 
