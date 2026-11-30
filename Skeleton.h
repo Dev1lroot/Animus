@@ -21,6 +21,8 @@
 #include "Math.h"
 #include "Mesh.h"
 
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,8 @@ struct Bone {
     Vec3 tail{0, 0, 0.1};
     double roll = 0;        // radians about head -> tail (which way the bone's X faces)
     bool alive = true;
+    bool hidden = false;    // not drawn in the view, nor picked (Hierarchy)
+    bool locked = false;    // drawn, but selection passes it by (Hierarchy)
     // A passive bone (a tail, ears, hair): in Spatia it swings after its parent, springing back to its rest.
     bool physics = false;
     double stiffness = 0.35; // 0 limp .. 1 stiff
@@ -71,13 +75,27 @@ struct Skeleton {
     Id find(const std::string& name) const;         // kNone if there is none
     Id add(Bone b);                                  // a unique name is made from b.name
     void remove(Id bone);                            // its children hang from its parent; what it moved, unbound
+    // It hangs from `parent` from now on (kNone: from nothing); where it is stays. False if parent is it or
+    // hangs from it (a loop), or nothing changes.
+    bool setParent(Id bone, Id parent);
+    // Every bone's head and tail moved by xf (a component opened or closed, a rig packed into one).
+    void transform(const Mat4& xf);
+    // These bones (with what hangs from them only if listed too) copied into `to`, placed by xf, then removed here.
+    // Their weights go too, matched by position (a vertex of fromMesh, placed by xf, found in toMesh); and their
+    // bindings, of instances that are inside `to`'s level now (bindInto). Returns old -> new bone ids.
+    std::map<Id, Id> moveInto(Skeleton& to, const std::set<Id>& which, const Mat4& xf, const Mesh* fromMesh = nullptr,
+                              const Mesh* toMesh = nullptr, const std::set<Id>* bindInto = nullptr);
+    // The instances bound (rigid parts) renumbered (old -> new; those missing are let go).
+    void remapInstances(const std::map<Id, Id>& m);
     void bind(Id instance, Id bone);                 // (kNone bone: unbind)
     Id boneOf(Id instance) const;                    // the bone an instance follows, or kNone
     // Gives a vertex this share (0..1) of a bone (0: takes it away); its other bones share the rest as they did.
     // The four that weigh most are kept, summing to 1.
     void setWeight(Id vertex, Id bone, float w);
     const VertexWeights* weightsOf(Id vertex) const;
-    // Every vertex of the mesh to its nearest bone (by distance to the bone's segment), weight 1.
+    // Every vertex of the mesh to its nearest bones (by distance to their segments): the nearest one, and near a
+    // joint the others about as near too (within half as far again, or a twentieth of the bone's length), nearer
+    // ones weighing more, so the skin bends smoothly there.
     void autoWeights(const Mesh& mesh);
     // Bones parents first (a parent's index before its children's); a bone whose parent chain loops is cut free.
     std::vector<Id> order() const;

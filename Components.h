@@ -89,6 +89,23 @@ ModelState extractSelection(const ModelState& st, const Selection& sel);
 // everything placed from one prefab stays linked. Returns the definition id.
 Id importDefinition(Document& doc, const ModelState& src, Id def);
 
+// Restructuring (the Hierarchy's drag and drop). All of these need every component closed (st.editing kNone).
+// A path is the instances from the top down: where a row of the tree sits. What moves stays where it is in the
+// world (seen through that path); it shows up in every placement of what it went into.
+//   inst, now inside the placements along `from` (empty: the model itself), goes inside the definition of the last
+//   instance of `into` (empty: the model itself). False when it would go inside itself, or is there already.
+bool moveInstanceInto(ModelState& st, Id inst, const std::vector<Id>& from, const std::vector<Id>& into);
+//   the model's loose geometry goes inside the definition of the last instance of `into` (not empty).
+bool moveLooseGeometryInto(ModelState& st, const std::vector<Id>& into);
+// Skinning a component with bones of the level being edited: the bones go inside it (into its own coordinates,
+// so every copy of it has them) and its geometry is weighted to them all (Skeleton::autoWeights). False if
+// there is nothing to do.
+bool packRigInto(ModelState& st, Id inst, const std::set<Id>& bones);
+// definition -> world along a path of instances (closed state)
+Mat4 pathTransform(const ModelState& st, const std::vector<Id>& path);
+// The inverse of an affine matrix (rotation, scale, shear and translation).
+Mat4 affineInverse(const Mat4& m);
+
 void openComponent(ModelState& st, Id inst);
 // Closes the innermost open one; what is around it stays open.
 void closeComponent(ModelState& st);

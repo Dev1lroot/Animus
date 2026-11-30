@@ -18,6 +18,15 @@ Mat4 rigidInverse(const Mat4& m) {
     return r;
 }
 
+bool Skeleton::setParent(Id bone, Id parent) {
+    auto ok = [&](Id b) { return b >= 0 && b < (Id)bones.size() && bones[b].alive; };
+    if (!ok(bone) || (parent != kNone && !ok(parent)) || bones[bone].parent == parent) return false;
+    for (Id up = parent; ok(up); up = bones[up].parent)
+        if (up == bone) return false;
+    bones[bone].parent = parent;
+    return true;
+}
+
 bool Skeleton::empty() const {
     for (const Bone& b : bones)
         if (b.alive) return false;
@@ -111,15 +120,75 @@ void Skeleton::autoWeights(const Mesh& mesh) {
     weights.clear();
     for (Id v = 0; v < (Id)mesh.vertices.size(); ++v) {
         if (!mesh.vertices[v].alive) continue;
-        Id best = kNone;
-        double bestD = 1e300;
-        for (Id b = 0; b < (Id)bones.size(); ++b) {
-            if (!bones[b].alive) continue;
-            const double d = segmentDistance(mesh.vertices[v].p, bones[b].head, bones[b].tail);
-            if (d < bestD) bestD = d, best = b;
+        std::vector<std::pair<double, Id>> near;
+        for (Id b = 0; b < (Id)bones.size(); ++b)
+            if (bones[b].alive) near.push_back({segmentDistance(mesh.vertices[v].p, bones[b].head, bones[b].tail), b});
+        if (near.empty()) continue;
+        std::sort(near.begin(), near.end());
+        // (the reach grows with the bone's length too: a vertex on a joint, as near to both bones, shares them)
+        const Bone& nb = bones[near[0].second];
+        const double d0 = near[0].first, reach = d0 * 1.5 + 0.05 * (nb.tail - nb.head).length() + 1e-9;
+        VertexWeights w;
+        w.vertex = v;
+        float sum = 0;
+        for (size_t k = 0; k < near.size() && k < 4 && near[k].first <= reach; ++k) {
+            // full weight at the nearest distance, none at 1.5 times it
+            const double t = std::clamp((reach - near[k].first) / (reach - d0), 0.0, 1.0);
+            if (t <= 1e-6) continue;
+            w.bone[k] = near[k].second, w.weight[k] = float(t * t), sum += w.weight[k];
         }
-        if (best != kNone) setWeight(v, best, 1);
+        if (sum <= 0) continue;
+        for (float& x : w.weight) x /= sum;
+        weights.push_back(w);
     }
+}
+
+void Skeleton::transform(const Mat4& xf) {
+    for (Bone& b : bones) b.head = xf.transformPoint(b.head), b.tail = xf.transformPoint(b.tail);
+}
+
+std::map<Id, Id> Skeleton::moveInto(Skeleton& to, const std::set<Id>& which, const Mat4& xf, const Mesh* fromMesh, const Mesh* toMesh,
+                                    const std::set<Id>* bindInto) {
+    std::map<Id, Id> m;
+    for (Id b : order()) {   // (parents first: a parent moved has its new id when its child is placed)
+        if (!which.count(b) || !bones[b].alive) continue;
+        Bone nb = bones[b];
+        nb.head = xf.transformPoint(nb.head), nb.tail = xf.transformPoint(nb.tail);
+        auto pit = m.find(nb.parent);
+        nb.parent = pit == m.end() ? kNone : pit->second;
+        m[b] = to.add(nb);
+    }
+    if (fromMesh && toMesh)
+        for (const VertexWeights& w : weights) {
+            if (w.vertex < 0 || w.vertex >= (Id)fromMesh->vertices.size() || !fromMesh->vertices[w.vertex].alive) continue;
+            VertexWeights nw;
+            float sum = 0;
+            for (int k = 0, n = 0; k < 4; ++k) {
+                auto it = m.find(w.bone[k]);
+                if (it == m.end() || w.weight[k] <= 0) continue;
+                nw.bone[n] = it->second, nw.weight[n] = w.weight[k], sum += w.weight[k], ++n;
+            }
+            if (sum <= 0) continue;
+            nw.vertex = toMesh->findVertex(xf.transformPoint(fromMesh->vertices[w.vertex].p), 1e-6);
+            if (nw.vertex == kNone) continue;
+            for (float& x : nw.weight) x /= sum;
+            std::erase_if(to.weights, [&](const VertexWeights& o) { return o.vertex == nw.vertex; });
+            to.weights.push_back(nw);
+        }
+    if (bindInto)
+        for (const BoneBinding& x : bindings) {
+            auto it = m.find(x.bone);
+            if (it != m.end() && bindInto->count(x.instance)) to.bind(x.instance, it->second);
+        }
+    for (const auto& [b, nb] : m) remove(b);
+    return m;
+}
+
+void Skeleton::remapInstances(const std::map<Id, Id>& m) {
+    std::vector<BoneBinding> out;
+    for (const BoneBinding& x : bindings)
+        if (auto it = m.find(x.instance); it != m.end()) out.push_back({it->second, x.bone});
+    bindings = std::move(out);
 }
 
 std::vector<Id> Skeleton::order() const {

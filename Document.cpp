@@ -57,6 +57,7 @@ void Document::commitOp() {
     }
     redo_.clear();
     modified = true;
+    if (onHistory && !undo_.empty()) onHistory("did " + undo_.back().first);
     validateSelection();
     notifyChanged();
 }
@@ -76,6 +77,7 @@ void Document::cancelOp() {
 bool Document::undo() {
     if (posing_ && opDepth_ == 0) exitPose();
     if (undo_.empty() || opDepth_ > 0) return false;
+    if (onHistory) onHistory("undid " + undo_.back().first);
     redo_.emplace_back(undo_.back().first, std::move(state));
     state = std::move(undo_.back().second);
     undo_.pop_back();
@@ -90,6 +92,7 @@ bool Document::undo() {
 bool Document::redo() {
     if (posing_ && opDepth_ == 0) exitPose();
     if (redo_.empty() || opDepth_ > 0) return false;
+    if (onHistory) onHistory("redid " + redo_.back().first);
     undo_.emplace_back(redo_.back().first, std::move(state));
     state = std::move(redo_.back().second);
     redo_.pop_back();
@@ -205,17 +208,34 @@ void Document::validateSelection() {
     const auto& objs = state.objects;
     for (auto it = selection.objects.begin(); it != selection.objects.end();)
         it = (state.editing != kNone || *it < 0 || *it >= (Id)objs.size() || !objs[*it].alive) ? selection.objects.erase(it) : ++it;
-    const auto& bones = state.skeleton.bones;
+    const auto& bones = state.activeSkeleton().bones;
     for (auto it = selection.bones.begin(); it != selection.bones.end();)
         it = (*it < 0 || *it >= (Id)bones.size() || !bones[*it].alive) ? selection.bones.erase(it) : ++it;
     if (!(before == selection)) notifySelection();
 }
 
+bool Document::boneLocked(Id b) const {
+    const auto& bones = state.activeSkeleton().bones;
+    return b >= 0 && b < (Id)bones.size() && (bones[b].locked || bones[b].hidden);
+}
+
+void Document::dropLocked(Selection& s) const {
+    if (state.editing == kNone && state.geometryLocked) {
+        s.faces.clear();
+        s.edges.clear();
+    }
+    for (auto it = s.instances.begin(); it != s.instances.end();)
+        it = *it >= 0 && *it < (Id)state.instances.size() && state.instances[*it].locked ? s.instances.erase(it) : ++it;
+    for (auto it = s.objects.begin(); it != s.objects.end();)
+        it = *it >= 0 && *it < (Id)state.objects.size() && state.objects[*it].locked ? s.objects.erase(it) : ++it;
+    for (auto it = s.bones.begin(); it != s.bones.end();) it = boneLocked(*it) ? s.bones.erase(it) : ++it;
+}
+
 void Document::enterPose() {
-    if (posing_ || opDepth_ > 0 || state.skeleton.bones.empty()) return;
+    if (posing_ || opDepth_ > 0 || state.activeSkeleton().bones.empty()) return;
     poseRest_ = state;
     posing_ = true;
-    setPoseTurns(std::vector<Mat4>(state.skeleton.bones.size()));
+    setPoseTurns(std::vector<Mat4>(state.activeSkeleton().bones.size()));
     if (onPoseChanged) onPoseChanged();
 }
 
@@ -236,7 +256,7 @@ void Document::exitPose() {
 
 void Document::setPoseTurns(std::vector<Mat4> turns) {
     if (!posing_) return;
-    const Skeleton& sk = poseRest_.skeleton;
+    const Skeleton& sk = poseRest_.activeSkeleton();   // (the bones of the level being edited)
     turns.resize(sk.bones.size());
     poseTurns_ = std::move(turns);
     poseXf_ = sk.posedTurns(poseTurns_);
@@ -246,33 +266,33 @@ void Document::setPoseTurns(std::vector<Mat4> turns) {
         if (x.instance >= 0 && x.instance < (Id)st.instances.size() && x.bone >= 0 && x.bone < (Id)poseXf_.size())
             st.instances[x.instance].xf = poseXf_[x.bone] * st.instances[x.instance].xf;
     for (const VertexWeights& w : sk.weights) {
-        if (w.vertex < 0 || w.vertex >= (Id)st.mesh.vertices.size()) continue;
-        const Vec3 p0 = poseRest_.mesh.vertices[w.vertex].p;
+        if (w.vertex < 0 || w.vertex >= (Id)st.activeMesh().vertices.size()) continue;
+        const Vec3 p0 = poseRest_.activeMesh().vertices[w.vertex].p;
         Vec3 p;
         float sum = 0;
         for (int k = 0; k < 4; ++k)
             if (w.bone[k] >= 0 && w.bone[k] < (Id)poseXf_.size() && w.weight[k] > 0) p = p + poseXf_[w.bone[k]].transformPoint(p0) * w.weight[k], sum += w.weight[k];
-        if (sum > 0) st.mesh.vertices[w.vertex].p = p / sum;
+        if (sum > 0) st.activeMesh().vertices[w.vertex].p = p / sum;
     }
-    for (Id f = 0; f < (Id)st.mesh.faces.size(); ++f)
-        if (st.mesh.faces[f].alive) st.mesh.recomputeNormal(f);
+    for (Id f = 0; f < (Id)st.activeMesh().faces.size(); ++f)
+        if (st.activeMesh().faces[f].alive) st.activeMesh().recomputeNormal(f);
     const Selection sel = selection;
     const Id editing = state.editing;
     state = std::move(st);
     state.editing = editing;
-    state.mesh.markGeometryMoved();
+    state.activeMesh().markGeometryMoved();
     selection = sel;
     notifyChanged();
 }
 
 Vec3 Document::boneHead(Id b) const {
-    const auto& bones = state.skeleton.bones;
+    const auto& bones = state.activeSkeleton().bones;
     if (b < 0 || b >= (Id)bones.size()) return {};
     return posing_ && b < (Id)poseXf_.size() ? poseXf_[b].transformPoint(bones[b].head) : bones[b].head;
 }
 
 Vec3 Document::boneTail(Id b) const {
-    const auto& bones = state.skeleton.bones;
+    const auto& bones = state.activeSkeleton().bones;
     if (b < 0 || b >= (Id)bones.size()) return {};
     return posing_ && b < (Id)poseXf_.size() ? poseXf_[b].transformPoint(bones[b].tail) : bones[b].tail;
 }

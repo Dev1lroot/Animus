@@ -77,6 +77,9 @@ struct ComponentDef {
     Mesh mesh;
     std::vector<AnimState> states;
     std::string prefab; // the prefab it was placed from, for showing that
+    // Its own bones (a rig packed with its geometry, cloned with it): in the definition's coordinates (baked like
+    // its mesh while it is open), weights by its mesh's vertices, bindings of the instances inside it.
+    Skeleton skeleton;
     // What a file format keeps with it that Forma has no place for (JSON text,
     // saved with the model): an Open Block Model group's tags and cubes, for one.
     std::string extra;
@@ -88,6 +91,7 @@ struct Instance {
     Mat4 xf; // definition -> world
     bool alive = true;
     bool hidden = false;
+    bool locked = false;  // seen, but selection passes it by (Hierarchy's lock)
     EntityProps entity;
     Id parent = kNone;    // the definition this one is inside; kNone = the model itself
     bool dynamic = false; // Game Mode: collides as a moving body, not as static geometry
@@ -103,6 +107,7 @@ struct SceneObject {
     bool alive = true;
     bool enabled = true;    // lights: switched on
     bool hidden = false;    // not shown; a hidden light does not shine
+    bool locked = false;    // seen, but selection passes it by
     Color color = Color(1.0f, 0.95f, 0.85f);
     double intensity = 3;   // lights; point and spot lights at 1 m
     double range = 15;      // point and spot: meters until the light has faded out
@@ -124,10 +129,12 @@ struct ModelState {
     std::vector<Instance> instances;
     std::vector<SceneObject> objects;
     Timeline timeline; // the Animator's layers and keyframes
-    Skeleton skeleton; // bones (Skeleton.h): what the instances and loose vertices follow when posed
+    Skeleton skeleton; // the model's own bones (Skeleton.h): what its instances and loose vertices follow when posed
     // What a file format (a plugin) keeps with the whole model that Forma has
     // no place for: JSON text, saved with it (see ComponentDef::extra).
     std::string extra;
+    // The loose top-level geometry is locked (Hierarchy): seen, but selection passes it by.
+    bool geometryLocked = false;
     // Instance open for editing (kNone = top level). While open, its
     // definition mesh and the transforms of the components inside it hold world
     // coordinates (the instance transform is baked in) so every tool edits it
@@ -136,6 +143,9 @@ struct ModelState {
     std::vector<Id> outerOpen; // the ones open around it, outermost first
 
     Id activeDef() const { return editing == kNone ? kNone : instances[editing].def; }
+    // The bones of the level being edited: the model's own, or those of the component open.
+    Skeleton& activeSkeleton() { return editing == kNone ? skeleton : defs[instances[editing].def].skeleton; }
+    const Skeleton& activeSkeleton() const { return editing == kNone ? skeleton : defs[instances[editing].def].skeleton; }
 
     Mesh& activeMesh() { return editing == kNone ? mesh : defs[instances[editing].def].mesh; }
     const Mesh& activeMesh() const { return editing == kNone ? mesh : defs[instances[editing].def].mesh; }
@@ -231,6 +241,10 @@ public:
     // Adds a light or camera with a unique name; returns its id.
     Id addObject(SceneObject o);
     void validateSelection();
+    // Takes out of s what is locked (Hierarchy): locked components, lights, cameras and bones, and the loose
+    // geometry while it is locked and edited at the top level. Selecting passes them by.
+    void dropLocked(Selection& s) const;
+    bool boneLocked(Id b) const;
 
     // Pose Mode: the model as its bones pose it. The model at rest is kept aside (poseRest); each bone has a turn
     // (in its own frame, after its rest: Skeleton::posedTurns), and what is shown (state) is the rest bent by them,
@@ -250,6 +264,8 @@ public:
 
     // Change notification hooks (set by the UI).
     std::function<void()> onChanged;
+    // What happened to the history: "did <name>", "undid <name>", "redid <name>" (the log follows it).
+    std::function<void(const std::string&)> onHistory;
     std::function<void()> onSelectionChanged;
     void notifyChanged() { if (onChanged) onChanged(); }
     void notifySelection() { if (onSelectionChanged) onSelectionChanged(); }

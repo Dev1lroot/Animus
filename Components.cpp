@@ -2,6 +2,7 @@
 #include "Components.h"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <random>
@@ -265,7 +266,13 @@ Id makeComponent(ModelState& st, const Selection& sel, const std::string& name) 
         if (aliveInstance(st, i) && st.instances[i].parent == st.activeDef()) insts.insert(i);
     for (Id f : faces)
         for (Id e : top.faceEdges(f)) edges.insert(e);
-    if (edges.empty() && insts.empty()) return kNone;
+    std::set<Id> bones;   // (bones of the level being edited: packed with the rest)
+    {
+        const Skeleton& sk = st.activeSkeleton();
+        for (Id b : sel.bones)
+            if (b >= 0 && b < (Id)sk.bones.size() && sk.bones[b].alive) bones.insert(b);
+    }
+    if (edges.empty() && insts.empty() && bones.empty()) return kNone;
 
     // Component axes at the minimum corner of the bounding box.
     Vec3 mn, mx;
@@ -279,6 +286,10 @@ Id makeComponent(ModelState& st, const Selection& sel, const std::string& name) 
             grow(mn, mx, any, b);
         }
     }
+    for (Id b : bones) {
+        grow(mn, mx, any, st.activeSkeleton().bones[b].head);
+        grow(mn, mx, any, st.activeSkeleton().bones[b].tail);
+    }
 
     ComponentDef def;
     def.name = uniqueComponentName(st, name.empty() ? std::string("Component") : name);
@@ -287,6 +298,15 @@ Id makeComponent(ModelState& st, const Selection& sel, const std::string& name) 
     const Id parentBefore = st.activeDef();
     st.defs.push_back(std::move(def));
     const Id newDef = (Id)st.defs.size() - 1;
+
+    // The bones go in (their weights matched by position, their bound parts that go in staying bound); parts that
+    // go in without their bone are let go of it.
+    {
+        Skeleton& outer = st.activeSkeleton();
+        if (!bones.empty())
+            outer.moveInto(st.defs[newDef].skeleton, bones, Mat4::translation(-mn), &st.activeMesh(), &st.defs[newDef].mesh, &insts);
+        std::erase_if(outer.bindings, [&](const BoneBinding& x) { return insts.count(x.instance) > 0; });
+    }
 
     // Remove the geometry from where it was. Edges still bounding faces that
     // were not selected stay, so the surrounding geometry is left intact.
@@ -325,14 +345,30 @@ void explodeInstance(ModelState& st, Id inst, Selection* out) {
     if (!aliveInstance(st, inst)) return;
     if (st.instances[inst].parent != st.activeDef()) closeAllComponents(st);
     const Instance I = st.instances[inst];
-    appendMesh(st.activeMesh(), st.defs[I.def].mesh, I.xf * bakeOf(st, I.def).inverted(), nullptr, nullptr, true, out);
+    const Mat4 place = I.xf * bakeOf(st, I.def).inverted();
+    appendMesh(st.activeMesh(), st.defs[I.def].mesh, place, nullptr, nullptr, true, out);
     // What is inside comes out, as copies: other placements keep theirs.
+    std::map<Id, Id> kids;
+    std::set<Id> newKids;
     for (Id c : childrenOf(st, I.def)) {
         Instance copy = st.instances[c];
         copy.parent = st.activeDef();
-        copy.xf = I.xf * bakeOf(st, I.def).inverted() * copy.xf;
+        copy.xf = place * copy.xf;
         st.instances.push_back(copy);
+        kids[c] = (Id)st.instances.size() - 1;
+        newKids.insert(kids[c]);
         if (out) out->instances.insert((Id)st.instances.size() - 1);
+    }
+    // its bones too, as copies (weights onto the geometry that came out, bound parts onto their copies)
+    if (!st.defs[I.def].skeleton.empty()) {
+        Skeleton rig = st.defs[I.def].skeleton;
+        rig.remapInstances(kids);
+        std::set<Id> all;
+        for (Id b = 0; b < (Id)rig.bones.size(); ++b)
+            if (rig.bones[b].alive) all.insert(b);
+        const std::map<Id, Id> made = rig.moveInto(st.activeSkeleton(), all, place, &st.defs[I.def].mesh, &st.activeMesh(), &newKids);
+        if (out)
+            for (const auto& [o, n] : made) out->bones.insert(n);
     }
     st.instances[inst].alive = false;
 }
@@ -373,6 +409,7 @@ Id copyDefInto(ModelState& dst, const ModelState& src, Id d, std::map<Id, Id>& d
         instMap[c] = (Id)dst.instances.size() - 1;
     }
     remapStateChildren(dst.defs[nd], instMap);
+    dst.defs[nd].skeleton.remapInstances(instMap);
     dst.defs[nd].mesh.touch();
     return nd;
 }
@@ -390,7 +427,9 @@ void makeUnique(ModelState& st, const std::set<Id>& insts) {
         copy.mesh.touch();
         st.defs.push_back(std::move(copy));
         const Id nd = (Id)st.defs.size() - 1;
-        remapStateChildren(st.defs[nd], copyChildren(st, d, nd));
+        const std::map<Id, Id> kids = copyChildren(st, d, nd);
+        remapStateChildren(st.defs[nd], kids);
+        st.defs[nd].skeleton.remapInstances(kids);
         for (Id i : list) st.instances[i].def = nd;
     }
 }
@@ -535,7 +574,77 @@ Id importDefinition(Document& doc, const ModelState& src, Id def) {
         instMap[c] = (Id)doc.state.instances.size() - 1;
     }
     remapStateChildren(doc.state.defs[made], instMap);
+    doc.state.defs[made].skeleton.remapInstances(instMap);
     return made;
+}
+
+bool packRigInto(ModelState& st, Id inst, const std::set<Id>& bonesIn) {
+    if (!aliveInstance(st, inst) || st.instances[inst].parent != st.activeDef()) return false;
+    Skeleton& outer = st.activeSkeleton();
+    std::set<Id> bones;
+    for (Id b : bonesIn)
+        if (b >= 0 && b < (Id)outer.bones.size() && outer.bones[b].alive) bones.insert(b);
+    if (bones.empty()) return false;
+    ComponentDef& d = st.defs[st.instances[inst].def];
+    outer.moveInto(d.skeleton, bones, st.instances[inst].xf.inverted());
+    std::erase_if(outer.bindings, [&](const BoneBinding& x) { return x.instance == inst; });   // (skinned now, not a rigid part)
+    d.skeleton.autoWeights(d.mesh);
+    return true;
+}
+
+Mat4 affineInverse(const Mat4& m) {
+    // [A t]^-1 = [A^-1  -A^-1 t]
+    const double a = m.at(0, 0), b = m.at(0, 1), c = m.at(0, 2), d = m.at(1, 0), e = m.at(1, 1), f = m.at(1, 2), g = m.at(2, 0),
+                 h = m.at(2, 1), i = m.at(2, 2);
+    const double A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+    double det = a * A + b * B + c * C;
+    if (std::fabs(det) < 1e-300) det = 1e-300;
+    Mat4 r;
+    r.at(0, 0) = A / det, r.at(0, 1) = -(b * i - c * h) / det, r.at(0, 2) = (b * f - c * e) / det;
+    r.at(1, 0) = B / det, r.at(1, 1) = (a * i - c * g) / det, r.at(1, 2) = -(a * f - c * d) / det;
+    r.at(2, 0) = C / det, r.at(2, 1) = -(a * h - b * g) / det, r.at(2, 2) = (a * e - b * d) / det;
+    const Vec3 t(m.at(0, 3), m.at(1, 3), m.at(2, 3));
+    for (int k = 0; k < 3; ++k) r.at(k, 3) = -(r.at(k, 0) * t.x + r.at(k, 1) * t.y + r.at(k, 2) * t.z);
+    return r;
+}
+
+Mat4 pathTransform(const ModelState& st, const std::vector<Id>& path) {
+    Mat4 xf;
+    for (Id i : path)
+        if (i >= 0 && i < (Id)st.instances.size()) xf = xf * st.instances[i].xf;
+    return xf;
+}
+
+bool moveInstanceInto(ModelState& st, Id inst, const std::vector<Id>& from, const std::vector<Id>& into) {
+    if (st.editing != kNone || !aliveInstance(st, inst)) return false;
+    for (Id i : into)
+        if (!aliveInstance(st, i) || i == inst) return false;
+    Instance& I = st.instances[inst];
+    const Id target = into.empty() ? kNone : st.instances[into.back()].def;
+    if (target == I.parent) return false;
+    if (target != kNone && (target == I.def || definitionContains(st, I.def, target))) return false;   // (into itself)
+    I.xf = affineInverse(pathTransform(st, into)) * pathTransform(st, from) * I.xf;
+    I.parent = target;
+    return true;
+}
+
+bool moveLooseGeometryInto(ModelState& st, const std::vector<Id>& into) {
+    if (st.editing != kNone || into.empty()) return false;
+    for (Id i : into)
+        if (!aliveInstance(st, i)) return false;
+    if (st.mesh.aliveFaceCount() == 0 && st.mesh.aliveEdgeCount() == 0) return false;
+    Mesh& dst = st.defs[st.instances[into.back()].def].mesh;
+    appendMesh(dst, st.mesh, affineInverse(pathTransform(st, into)));
+    dst.touch();
+    Mesh& m = st.mesh;   // (emptied in place: what caches it by its revision sees the change)
+    for (Id f = 0; f < (Id)m.faces.size(); ++f)
+        if (m.faces[f].alive) m.eraseFace(f);
+    for (Id e = 0; e < (Id)m.edges.size(); ++e)
+        if (m.edges[e].alive) m.eraseEdge(e, false);
+    m.removeOrphanVertices();
+    m.touch();
+    st.skeleton.weights.clear();   // (they were by the loose vertices' numbers)
+    return true;
 }
 
 void openComponent(ModelState& st, Id inst) {
@@ -547,6 +656,7 @@ void openComponent(ModelState& st, Id inst) {
     const Mat4 xf = st.instances[inst].xf;
     const Id def = st.instances[inst].def;
     bakeTransform(st.defs[def].mesh, xf);
+    st.defs[def].skeleton.transform(xf);
     for (Id c : childrenOf(st, def)) st.instances[c].xf = xf * st.instances[c].xf;
     if (st.editing != kNone) st.outerOpen.push_back(st.editing);
     st.editing = inst;
@@ -557,6 +667,7 @@ void closeComponent(ModelState& st) {
     const Instance I = st.instances[st.editing];
     const Mat4 inv = I.xf.inverted();
     bakeTransform(st.defs[I.def].mesh, inv);
+    st.defs[I.def].skeleton.transform(inv);
     for (Id c : childrenOf(st, I.def)) st.instances[c].xf = inv * st.instances[c].xf;
     if (st.outerOpen.empty()) {
         st.editing = kNone;
