@@ -258,8 +258,8 @@ void CollisionWorld::buildFromModel(const ModelState& st) {
         for (size_t i = 0; i + 2 < c.size(); i += 3) addTriangle(c[i], c[i + 1], c[i + 2]);
     };
     addMesh(st.mesh, nullptr);
-    for (const PlacedInstance& p : placedInstances(st))
-        if (!st.instances[p.inst].dynamic) addMesh(st.defs[p.def].mesh, &p.xf);
+    for (const PlacedInstance& p : placedInstances(st))   // (what doesn't collide, and all inside it, left out)
+        if (!st.instances[p.inst].dynamic && p.collides) addMesh(st.defs[p.def].mesh, &p.xf);
     build();
 }
 

@@ -33,6 +33,7 @@ struct PlacedInstance {
     Mat4 xf;            // definition mesh -> world
     bool active = true; // inside what is being edited (not the faded surroundings)
     Id root = kNone;    // the instance at the level being edited that it belongs to
+    bool collides = true; // it, and all it is inside, collide (Instance::collides)
 };
 // Every visible placement, parents before children, the open instance included.
 std::vector<PlacedInstance> placedInstances(const ModelState& st);

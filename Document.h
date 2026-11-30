@@ -10,6 +10,7 @@
 
 #include <functional>
 #include <set>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,9 +28,11 @@ struct Selection {
     std::set<Id> instances;    // component instances, at the level being edited
     std::set<Id> objects;      // lights and cameras in the world
     std::set<Id> bones;        // bones of the skeleton (Move and Rotate move them; in Pose Mode, pose them)
-    bool empty() const { return faces.empty() && edges.empty() && instances.empty() && objects.empty() && bones.empty(); }
-    size_t count() const { return faces.size() + edges.size() + instances.size() + objects.size() + bones.size(); }
-    void clear() { faces.clear(); edges.clear(); instances.clear(); objects.clear(); bones.clear(); }
+    std::set<Id> verts;        // single vertices of the active mesh (Select with Shift held: their dots)
+    bool empty() const { return faces.empty() && edges.empty() && instances.empty() && objects.empty() && bones.empty() && verts.empty(); }
+    size_t count() const { return faces.size() + edges.size() + instances.size() + objects.size() + bones.size() + verts.size(); }
+    void clear() { faces.clear(); edges.clear(); instances.clear(); objects.clear(); bones.clear(); verts.clear(); }
+    bool onlyVerts() const { return !verts.empty() && faces.empty() && edges.empty() && instances.empty() && objects.empty() && bones.empty(); }
     bool operator==(const Selection&) const = default;
 };
 
@@ -95,11 +98,15 @@ struct Instance {
     EntityProps entity;
     Id parent = kNone;    // the definition this one is inside; kNone = the model itself
     bool dynamic = false; // Game Mode: collides as a moving body, not as static geometry
+    // Something to walk on and into (Game Mode, Spatia): off for what is only seen (grass, foliage, a sculpture
+    // overhead). What is inside it goes with it.
+    bool collides = true;
 };
 
-// A light source or camera placed in the world.
+// A light source, a camera or a spawn point placed in the world. A spawn point is where players come into the
+// world in Spatia (and where Game Mode starts): its position on the ground, facing its target.
 struct SceneObject {
-    enum Kind { PointLight, SpotLight, DirectionalLight, ViewCamera };
+    enum Kind { PointLight, SpotLight, DirectionalLight, ViewCamera, SpawnPoint };
     Kind kind = PointLight;
     std::string name;
     Vec3 pos;
@@ -115,12 +122,15 @@ struct SceneObject {
     double softness = 0.3;  // spot: 0 hard edge .. 1 fades from the centre
     double fov = 35;        // camera: vertical field of view in degrees
     bool perspective = true;
-    bool isLight() const { return kind != ViewCamera; }
+    bool isLight() const { return kind != ViewCamera && kind != SpawnPoint; }
+    bool isCamera() const { return kind == ViewCamera; }
     bool aims() const { return kind != PointLight; }
 };
 const char* sceneObjectTypeName(SceneObject::Kind k);
 
 // Everything that participates in undo/redo.
+struct BakeData;   // (Bake.h)
+
 struct ModelState {
     Mesh mesh; // top-level loose geometry
     std::vector<Material> materials;
@@ -135,6 +145,8 @@ struct ModelState {
     std::string extra;
     // The loose top-level geometry is locked (Hierarchy): seen, but selection passes it by.
     bool geometryLocked = false;
+    // Its baked shadows (Bake.h), if baked: kept as baked (not undone), saved while they still fit the geometry
+    std::shared_ptr<const BakeData> bake;
     // Instance open for editing (kNone = top level). While open, its
     // definition mesh and the transforms of the components inside it hold world
     // coordinates (the instance transform is baked in) so every tool edits it

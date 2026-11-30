@@ -71,22 +71,23 @@ Mat4 instanceWorldXf(const ModelState& st, Id inst) {
 std::vector<PlacedInstance> placedInstances(const ModelState& st) {
     std::vector<PlacedInstance> out;
     const auto kids = childMap(st);
-    std::function<void(Id, const Mat4&, bool, Id, int)> walk = [&](Id i, const Mat4& outer, bool active, Id root, int depth) {
+    std::function<void(Id, const Mat4&, bool, Id, int, bool)> walk = [&](Id i, const Mat4& outer, bool active, Id root, int depth, bool solid) {
         const Instance& I = st.instances[i];
         if (!I.alive || I.hidden || I.def < 0 || I.def >= (Id)st.defs.size() || depth > 32) return;
         const Mat4 xf = outer * I.xf * bakeOf(st, I.def).inverted();
-        out.push_back({i, I.def, xf, active, root});
+        solid = solid && I.collides;
+        out.push_back({i, I.def, xf, active, root, solid});
         auto it = kids.find(I.def);
         if (it == kids.end()) return;
         for (Id c : it->second) {
-            if (i == st.editing) walk(c, xf, true, c, depth + 1);
-            else walk(c, xf, active, root, depth + 1);
+            if (i == st.editing) walk(c, xf, true, c, depth + 1, solid);
+            else walk(c, xf, active, root, depth + 1, solid);
         }
     };
     for (Id i = 0; i < (Id)st.instances.size(); ++i) {
         if (st.instances[i].parent != kNone) continue;
-        if (st.editing == kNone) walk(i, Mat4(), true, i, 0);
-        else walk(i, Mat4(), false, kNone, 0);
+        if (st.editing == kNone) walk(i, Mat4(), true, i, 0, true);
+        else walk(i, Mat4(), false, kNone, 0, true);
     }
     return out;
 }

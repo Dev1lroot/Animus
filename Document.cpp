@@ -178,6 +178,7 @@ const char* sceneObjectTypeName(SceneObject::Kind k) {
     case SceneObject::SpotLight: return "Spot Light";
     case SceneObject::DirectionalLight: return "Directional Light";
     case SceneObject::ViewCamera: return "Camera";
+    case SceneObject::SpawnPoint: return "Spawn Point";
     }
     return "Object";
 }
@@ -202,6 +203,8 @@ void Document::validateSelection() {
         it = (*it < 0 || *it >= (Id)m.faces.size() || !m.faces[*it].alive) ? selection.faces.erase(it) : ++it;
     for (auto it = selection.edges.begin(); it != selection.edges.end();)
         it = (*it < 0 || *it >= (Id)m.edges.size() || !m.edges[*it].alive) ? selection.edges.erase(it) : ++it;
+    for (auto it = selection.verts.begin(); it != selection.verts.end();)
+        it = (*it < 0 || *it >= (Id)m.vertices.size() || !m.vertices[*it].alive) ? selection.verts.erase(it) : ++it;
     const auto& insts = state.instances;
     for (auto it = selection.instances.begin(); it != selection.instances.end();)
         it = (*it < 0 || *it >= (Id)insts.size() || !insts[*it].alive || insts[*it].parent != state.activeDef()) ? selection.instances.erase(it) : ++it;
@@ -223,6 +226,7 @@ void Document::dropLocked(Selection& s) const {
     if (state.editing == kNone && state.geometryLocked) {
         s.faces.clear();
         s.edges.clear();
+        s.verts.clear();
     }
     for (auto it = s.instances.begin(); it != s.instances.end();)
         it = *it >= 0 && *it < (Id)state.instances.size() && state.instances[*it].locked ? s.instances.erase(it) : ++it;
