@@ -3,6 +3,8 @@
 // and an optional custom surface shader.
 #pragma once
 
+#include "MaterialGraph.h"
+
 #include <array>
 #include <cstdint>
 #include <map>
@@ -80,6 +82,9 @@ struct Material {
     std::string shader;
     // Values of the shader's `uniform` properties, by name.
     std::map<std::string, std::array<float, 4>> shaderProps;
+    // Made in Materia's node editor: the graph `shader` was compiled from (empty: the code is hand-written).
+    // Readers that only draw need the shader alone; editors keep the graph so it can be edited again.
+    MaterialGraph graph;
 
     bool hasTexture() const { return texture.valid(); }
     bool hasMap(MapSlot s) const { return maps[s].tex.valid(); }
@@ -89,6 +94,7 @@ struct Material {
         return false;
     }
     bool customShader() const { return shaderOn && !shader.empty(); }
+    bool fromGraph() const { return !graph.empty(); }
     // Needs the PBR renderer rather than the plain one.
     bool advanced() const { return pbr || hasAnyMap() || customShader(); }
     // Drawn with blending because of more than its opacity.
