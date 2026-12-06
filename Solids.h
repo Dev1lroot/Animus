@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - solid tools: boolean operations on closed components.
 //
 // A solid is a mesh whose faces close up: every edge of a face bounds exactly

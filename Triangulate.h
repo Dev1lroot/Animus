@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - polygon-with-holes triangulation (used only for GPU display and
 // triangle-based exporters; the model itself keeps true n-gon faces).
 #pragma once

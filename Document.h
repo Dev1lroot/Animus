@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - document: geometry, materials, guides, selection and undo history.
 #pragma once
 
@@ -243,9 +243,21 @@ public:
     bool canUndo() const { return !undo_.empty(); }
     size_t undoStackSize() const { return undo_.size(); }
     bool canRedo() const { return !redo_.empty(); }
-    std::string undoName() const { return undo_.empty() ? std::string() : undo_.back().first; }
-    std::string redoName() const { return redo_.empty() ? std::string() : redo_.back().first; }
+    std::string undoName() const { return undo_.empty() ? std::string() : undo_.back().name; }
+    std::string redoName() const { return redo_.empty() ? std::string() : redo_.back().name; }
+    std::string undoAuthor() const { return undo_.empty() ? std::string() : undo_.back().author; }
     void clearHistory();
+    // Who the steps begun from now on are credited to (the History panel shows it with each step).
+    std::string author;
+    // The whole history, oldest first: the steps done (historyIndex() of them), then the undone ones.
+    struct HistoryEntry {
+        std::string name, author;
+    };
+    std::vector<HistoryEntry> history() const;
+    size_t historyIndex() const { return undo_.size(); }
+    // Undoes or redoes until `done` steps are done (0: back to the start). False when it cannot (mid-edit, out of
+    // range).
+    bool jumpTo(size_t done);
     void reset(); // new empty document
 
     Id addMaterial(const Material& m);
@@ -284,7 +296,11 @@ public:
 
 private:
     void restored(); // after the state was replaced by an undo snapshot
-    std::vector<std::pair<std::string, ModelState>> undo_, redo_;
+    struct Step {
+        std::string name, author;
+        ModelState state;
+    };
+    std::vector<Step> undo_, redo_;
     int opDepth_ = 0;
     bool posing_ = false;
     ModelState poseRest_;

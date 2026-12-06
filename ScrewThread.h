@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - Screw Thread: a helical thread carved into, or raised out of,
 // a round surface.
 //

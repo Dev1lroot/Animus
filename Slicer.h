@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - Slicer: cuts a solid into pieces that fit a box (a 3D printer's
 // build volume), each piece a component of its own, optionally with
 // connectors on the cuts so the glued parts line up and hold better.

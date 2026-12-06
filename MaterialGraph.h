@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - a material's node graph (made in Materia, the ecosystem's material editor) and the surface shader it
 // stands for. The graph is turned into an ordinary custom surface shader (GLSL, see surfaceShaderTemplate()), so
 // whatever runs Forma's custom shaders (Forma, Spatia) draws a graph material without knowing about graphs.

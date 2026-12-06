@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - effects: whole-surface operations on the selected faces.
 //
 // Every effect takes the faces out of the mesh as a shared-vertex triangle

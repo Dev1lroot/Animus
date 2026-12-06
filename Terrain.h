@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - terrain sculpting (Mountain / Pit / Flatten brushes).
 //
 // Faces under the brush are converted into a triangle mesh joined by soft,

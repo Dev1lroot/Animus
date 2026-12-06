@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - the Animator's timeline (like a Flash timeline): layers, each
 // moving one component placement, light or camera through keyframes; a
 // motion tween between two keyframes moves it smoothly, otherwise it holds.

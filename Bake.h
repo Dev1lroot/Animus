@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - shadow baking: how much of the sun and of the sky reaches each part of every face, worked out once by rays
 // and kept as pictures (lightmaps), saved with the model, so a game (Spatia) shows soft shadows and darkened creases
 // without working them out each frame.

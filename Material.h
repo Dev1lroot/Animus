@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - materials: colour, texture image (stored as encoded bytes), PBR maps
 // and an optional custom surface shader.
 #pragma once

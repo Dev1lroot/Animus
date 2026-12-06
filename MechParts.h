@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - standard engineering parts: ISO metric fasteners (screws, bolts,
 // threaded rods, nuts, washers) and involute gears (spur gears, racks).
 //

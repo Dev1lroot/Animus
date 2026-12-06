@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - moving a texture over its faces: an affine change of a face side's
 // texture coordinates (move, resize, rotate, skew, mirror).
 #pragma once

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - animation states of components and how they play back.
 //
 // A state remembers where the vertices of a component are. To play, each

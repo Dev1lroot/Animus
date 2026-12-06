@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - components: shared definitions placed as transformed instances.
 //
 // Editing a definition changes every instance of it. To let all tools edit a

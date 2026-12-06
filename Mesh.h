@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - boundary-representation mesh with SketchUp-like semantics:
 //  * edges are first-class, faces are planar n-gons (outer loop + holes),
 //  * drawing an edge splits other edges at intersections and automatically

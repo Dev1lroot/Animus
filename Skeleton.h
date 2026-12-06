@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Forma - bones: a skeleton the model's parts follow when it is posed.
 //
 // A bone runs from its head (where it turns) to its tail, in the model's own

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "Document.h"
 
 #include "Components.h"
@@ -10,7 +10,7 @@ Document::Document() = default;
 void Document::beginOp(const std::string& name) {
     if (posing_ && opDepth_ == 0) exitPose();   // (an edit: on the model at rest)
     if (opDepth_++ > 0) return;
-    undo_.emplace_back(name, state);
+    undo_.push_back({name, author, state});
     if (undo_.size() > kMaxUndo) undo_.erase(undo_.begin());
 }
 
@@ -20,7 +20,7 @@ void Document::commitOp() {
     // Clean up faces an edit left behind that cannot be seen or picked
     // (zero-area, duplicates): they would otherwise never go away.
     if (!undo_.empty()) {
-        const ModelState& before = undo_.back().second;
+        const ModelState& before = undo_.back().state;
         Mesh& m = state.activeMesh();
         const Mesh& old = before.editing == state.editing ? before.activeMesh() : m;
         if (&old == &m || old.revision != m.revision) {
@@ -57,7 +57,7 @@ void Document::commitOp() {
     }
     redo_.clear();
     modified = true;
-    if (onHistory && !undo_.empty()) onHistory("did " + undo_.back().first);
+    if (onHistory && !undo_.empty()) onHistory("did " + undo_.back().name);
     validateSelection();
     notifyChanged();
 }
@@ -66,7 +66,7 @@ void Document::cancelOp() {
     if (opDepth_ == 0) return;
     if (--opDepth_ > 0) return;
     if (!undo_.empty()) {
-        state = std::move(undo_.back().second);
+        state = std::move(undo_.back().state);
         undo_.pop_back();
         restored();
     }
@@ -77,9 +77,9 @@ void Document::cancelOp() {
 bool Document::undo() {
     if (posing_ && opDepth_ == 0) exitPose();
     if (undo_.empty() || opDepth_ > 0) return false;
-    if (onHistory) onHistory("undid " + undo_.back().first);
-    redo_.emplace_back(undo_.back().first, std::move(state));
-    state = std::move(undo_.back().second);
+    if (onHistory) onHistory("undid " + undo_.back().name);
+    redo_.push_back({undo_.back().name, undo_.back().author, std::move(state)});
+    state = std::move(undo_.back().state);
     undo_.pop_back();
     restored();
     modified = true;
@@ -92,9 +92,9 @@ bool Document::undo() {
 bool Document::redo() {
     if (posing_ && opDepth_ == 0) exitPose();
     if (redo_.empty() || opDepth_ > 0) return false;
-    if (onHistory) onHistory("redid " + redo_.back().first);
-    undo_.emplace_back(redo_.back().first, std::move(state));
-    state = std::move(redo_.back().second);
+    if (onHistory) onHistory("redid " + redo_.back().name);
+    undo_.push_back({redo_.back().name, redo_.back().author, std::move(state)});
+    state = std::move(redo_.back().state);
     redo_.pop_back();
     restored();
     modified = true;
@@ -130,6 +130,23 @@ void Document::closeComponent() {
     selection.instances.insert(inst);
     notifySelection();
     notifyChanged();
+}
+
+std::vector<Document::HistoryEntry> Document::history() const {
+    std::vector<HistoryEntry> out;
+    out.reserve(undo_.size() + redo_.size());
+    for (const Step& s : undo_) out.push_back({s.name, s.author});
+    for (auto it = redo_.rbegin(); it != redo_.rend(); ++it) out.push_back({it->name, it->author});
+    return out;
+}
+
+bool Document::jumpTo(size_t done) {
+    if (opDepth_ > 0 || done > undo_.size() + redo_.size()) return false;
+    while (undo_.size() > done)
+        if (!undo()) return false;
+    while (undo_.size() < done)
+        if (!redo()) return false;
+    return true;
 }
 
 void Document::clearHistory() {
