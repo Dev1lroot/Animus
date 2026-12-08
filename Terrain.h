@@ -15,7 +15,9 @@
 
 namespace forma {
 
-enum class TerrainMode { Raise, Lower, Flatten, Paint };
+// Surface: paints a surface (a surfaceOnly material: grass, stones ... Material.h) at a density and a size, over
+// what is painted already. Water: digs a pond or a pool, its floor flat `depth` under where the stroke started.
+enum class TerrainMode { Raise, Lower, Flatten, Paint, Surface, Water };
 
 struct TerrainBrush {
     double radius = 1.0;   // meters
@@ -37,8 +39,12 @@ double terrainFalloff(double d, double radius, double hardness);
 std::vector<Id> triangulateFace(Mesh& m, Id f);
 
 // Adds `amount` (0..1) of material `mat` to a vertex's painted textures,
-// fading the others; mat == kNone fades everything (erases).
-void paintVertex(Vertex& v, Id mat, double amount);
+// fading the others; mat == kNone fades everything (erases). Surfaces painted
+// there (overlay[material] != 0) are neither faded nor counted.
+void paintVertex(Vertex& v, Id mat, double amount, const std::vector<char>* overlay = nullptr);
+// Moves a vertex's share of surface `surface` `amount` (0..1) of the way to `density` (0..1; 0 erases it), and its
+// size the same way to `scale`. Other paint stays as it is.
+void paintSurfaceVertex(Vertex& v, Id surface, double amount, double density, double scale);
 
 // Brush direction at a surface point: the area-weighted normal of the faces
 // under the brush, on the side of `toViewer`.
@@ -62,6 +68,12 @@ public:
     const Vec3& direction() const { return dir_; }
     // Material the Paint mode lays down (kNone erases painted textures).
     void setPaintMaterial(Id mat) { paintMat_ = mat; }
+    // Which materials are surfaces (by material id): painting textures leaves them be.
+    void setOverlay(std::vector<char> overlay) { overlay_ = std::move(overlay); }
+    // Surface mode: the density (0..1, 0 erases) and size painted.
+    void setSurfacePaint(double density, double scale) { surfDensity_ = density, surfScale_ = scale; }
+    // Water mode: how deep its floor is under where the stroke started.
+    void setWaterDepth(double d) { waterDepth_ = d; }
     // Changes radius/force/hardness for the rest of the stroke.
     void setBrush(const TerrainBrush& b) { brush_ = b; }
     // Overrides the brush direction (e.g. locked to the vertical axis).
@@ -84,6 +96,8 @@ private:
     std::vector<std::vector<Id>> edgeFaces_;
     int splitBudget_ = 0;
     Id paintMat_ = kNone;
+    std::vector<char> overlay_;
+    double surfDensity_ = 1, surfScale_ = 1, waterDepth_ = 1.2;
 };
 
 } // namespace forma

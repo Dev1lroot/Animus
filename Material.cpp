@@ -36,7 +36,7 @@ bool sameImage(const Texture& a, const Texture& b) {
 bool sameMaterial(const Material& a, const Material& b) {
     if (a.name != b.name || !(a.color == b.color) || a.opacity != b.opacity || a.pbr != b.pbr || a.baseStrength != b.baseStrength ||
         !(a.emission == b.emission) || a.flipNormalY != b.flipNormalY || a.blend != b.blend || a.shaderOn != b.shaderOn ||
-        a.shader != b.shader || a.shaderProps != b.shaderProps || !(a.graph == b.graph) || !sameImage(a.texture, b.texture))
+        a.shader != b.shader || a.shaderProps != b.shaderProps || !(a.graph == b.graph) || !(a.surface == b.surface) || a.cutout != b.cutout || a.foliage != b.foliage || a.surfaceOnly != b.surfaceOnly || !sameImage(a.texture, b.texture))
         return false;
     for (int i = 0; i < MapSlotCount; ++i)
         if (a.maps[i].strength != b.maps[i].strength || !sameImage(a.maps[i].tex, b.maps[i].tex)) return false;

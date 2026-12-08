@@ -86,6 +86,9 @@ struct ComponentDef {
     // What a file format keeps with it that Forma has no place for (JSON text,
     // saved with the model): an Open Block Model group's tags and cubes, for one.
     std::string extra;
+    // Made or remade by Bake Materials (relief, strewn things, grass layers as faces): kept in a .scena as a .forma
+    // of its own (parts/), the bulk of the file, apart from the rest of the body.
+    bool baked = false;
 };
 
 // One placement of a component definition.

@@ -62,6 +62,64 @@ inline std::array<MaterialMap, MapSlotCount> defaultMaterialMaps() {
     return m;
 }
 
+// What a material adds to a surface besides its look: a material is a surface, not only a picture
+// (FORMATS.md, material.json's "surface"). All of it is worked out from the material's numbers and its seeds, so
+// Forma, Materia and Spatia make the very same thing (core/SurfaceGen); Forma's Bake Materials turns it into plain
+// geometry and pictures.
+//  * relief: the surface really moved by its height (the Height map, or a pattern of its own), subdivided finely
+//  * layers: thin 2D layers stacked above it (grass, moss, fur, carpet); its shader sees which (s.layer, s.part)
+//  * scatter: things strewn over it (rocks, pebbles, tufts), by a seed, as dense as asked, in patches if asked
+//  * variation: its tiles shifted at random and its colour varied in patches, so it never shows repeating
+struct SurfaceScatter {
+    // Grass: cards (upright quads at random turns) the shader draws a dozen blades on; Tuft: three crossed cards
+    enum Shape { Rock, Pebble, Tuft, Grass };
+    int shape = Rock;
+    double density = 1.5;                    // things a square metre
+    double sizeMin = 0.08, sizeMax = 0.3;    // metres across (grass and tufts: tall)
+    double sink = 0.35;                      // the share of a thing's height below the surface
+    double clump = 0;                        // 0 evenly strewn .. 1 only in patches
+    double clumpScale = 4;                   // metres: the patches' size
+    uint32_t seed = 1;
+    Color tint = Color(1, 1, 1);             // multiplies the material's colour on them
+    bool operator==(const SurfaceScatter&) const = default;
+};
+
+// A prop a surface plants (the Surface Painter): trees, bushes, boulders, crystals, made by a generator plugin
+// (Draw > Nature) in a few variants and put down as components, each turned and sized at random. Unlike scatter,
+// they are real instances in the model once planted (Spatia and every reader see plain components).
+struct SurfaceProp {
+    std::string generator = "Tree Generator";   // a generator plugin's command name
+    std::string kind;                           // one of its kinds ("Conifer", "Bush", "Boulder" ...); empty: its first
+    double density = 1;                         // props a hundred square metres, where painted fully
+    double sizeMin = 0.8, sizeMax = 1.25;       // times the size the generator makes it
+    int variants = 4;                           // different ones made (and shared by all that are planted)
+    uint32_t seed = 1;
+    bool operator==(const SurfaceProp&) const = default;
+};
+
+struct SurfaceSpec {
+    enum Pattern { HeightMap, Noise, Stones, Ripples };
+    double relief = 0;                       // metres the height moves the surface (0: flat)
+    double midlevel = 0.5;                   // the height that stays where the face is
+    double detail = 0.1;                     // metres: the longest edge of the subdivided surface
+    int pattern = HeightMap;                 // where the height comes from (a pattern: no map needed)
+    double patternScale = 0.6;               // metres: the size of the pattern's stones, bumps or waves
+    uint32_t seed = 1;
+    int layers = 0;                          // 2D layers over the surface (0: none)
+    double layerHeight = 0.06;               // metres from the surface to the top layer
+    double layerDensity = 90;                // blades (strands) a metre across, for the built-in grass
+    std::vector<SurfaceScatter> scatter;
+    std::vector<SurfaceProp> props;          // planted by the Surface Painter (not made live)
+    bool vary = false;                       // tiles shifted at random (no repeating)
+    uint32_t varySeed = 1;
+    double varyTint = 0;                     // 0 .. 1: colour varied in patches
+    double varyScale = 6;                    // metres: those patches' size
+    bool hasRelief() const { return relief > 0; }
+    bool geometry() const { return relief > 0 || layers > 0 || !scatter.empty(); }
+    bool any() const { return geometry() || vary || varyTint > 0 || !props.empty(); }
+    bool operator==(const SurfaceSpec&) const = default;
+};
+
 struct Material {
     std::string name;
     Color color = Color::rgb8(200, 200, 200);
@@ -85,6 +143,14 @@ struct Material {
     // Made in Materia's node editor: the graph `shader` was compiled from (empty: the code is hand-written).
     // Readers that only draw need the shader alone; editors keep the graph so it can be edited again.
     MaterialGraph graph;
+    // Relief, layers, scattered things and variation (above).
+    SurfaceSpec surface;
+    bool cutout = false;             // holes where its picture's alpha is under a half (baked grass layers)
+    bool foliage = false;            // shaded as facing up, from either side: lit as the ground it grows on (baked grass)
+    // Only its surface (relief, layers, strewn things), none of its own colour: painted on (by Bake Materials, for
+    // what was kept live) it moves, grows and strews what it says where it is painted, and is never drawn over the
+    // face itself. Its colour and pictures are its layers' and things'.
+    bool surfaceOnly = false;
 
     bool hasTexture() const { return texture.valid(); }
     bool hasMap(MapSlot s) const { return maps[s].tex.valid(); }
@@ -96,7 +162,7 @@ struct Material {
     bool customShader() const { return shaderOn && !shader.empty(); }
     bool fromGraph() const { return !graph.empty(); }
     // Needs the PBR renderer rather than the plain one.
-    bool advanced() const { return pbr || hasAnyMap() || customShader(); }
+    bool advanced() const { return pbr || hasAnyMap() || customShader() || surface.any() || cutout; }
     // Drawn with blending because of more than its opacity.
     bool blended() const { return advanced() && (blend || hasMap(MapOpacity)); }
     // Real-world size of one tile; the base image decides, then the first map.

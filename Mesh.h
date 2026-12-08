@@ -44,6 +44,7 @@ struct FaceSide {
 struct PaintWeight {
     Id material = kNone;
     float weight = 0;
+    float scale = 1;   // a surface's size here (the Surface Painter); textures ignore it
 };
 
 struct Vertex {

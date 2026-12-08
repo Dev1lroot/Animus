@@ -174,6 +174,9 @@ bool bakeShadows(const ModelState& st, const BakeSettings& s, BakeData& out, con
         for (Id f = 0; f < (Id)m.faces.size(); ++f) {
             const Face& F = m.faces[f];
             if (!F.alive || F.hidden || F.outer.size() < 3) continue;
+            // (cut-out faces, as baked grass layers: mostly holes; they neither shade nor need shadows of their own)
+            auto cut = [&](Id mat) { return mat >= 0 && mat < (Id)st.materials.size() && st.materials[mat].cutout; };
+            if (cut(F.front.material) && (F.back.material < 0 || cut(F.back.material))) continue;
             Job j;
             j.root = root, j.instance = instance, j.face = f;
             auto loop = [&](const std::vector<Id>& L) {

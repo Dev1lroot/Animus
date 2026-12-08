@@ -126,9 +126,15 @@ std::vector<Id> triangulateFace(Mesh& m, Id f) {
     return out;
 }
 
-void paintVertex(Vertex& v, Id mat, double amount) {
+void paintVertex(Vertex& v, Id mat, double amount, const std::vector<char>* overlay) {
     const float a = (float)std::clamp(amount, 0.0, 1.0);
     if (a <= 0) return;
+    auto isSurface = [&](Id m) { return overlay && m >= 0 && m < (Id)overlay->size() && (*overlay)[m]; };
+    // the surfaces painted here: kept aside, as they are
+    std::vector<PaintWeight> surfaces;
+    for (const PaintWeight& w : v.paint)
+        if (isSurface(w.material)) surfaces.push_back(w);
+    std::erase_if(v.paint, [&](const PaintWeight& w) { return isSurface(w.material); });
     bool found = false;
     for (PaintWeight& w : v.paint) {
         w.weight *= 1 - a;
@@ -143,6 +149,22 @@ void paintVertex(Vertex& v, Id mat, double amount) {
         std::sort(v.paint.begin(), v.paint.end(), [](const auto& x, const auto& y) { return x.weight > y.weight; });
         v.paint.resize(kMaxLayers);
     }
+    v.paint.insert(v.paint.end(), surfaces.begin(), surfaces.end());
+}
+
+void paintSurfaceVertex(Vertex& v, Id surface, double amount, double density, double scale) {
+    const float a = (float)std::clamp(amount, 0.0, 1.0);
+    if (a <= 0 || surface == kNone) return;
+    auto it = std::find_if(v.paint.begin(), v.paint.end(), [&](const PaintWeight& w) { return w.material == surface; });
+    if (it == v.paint.end()) {
+        if (density <= 0) return;
+        if (v.paint.size() >= 2 * kMaxLayers) return;   // (four textures and four surfaces at most)
+        v.paint.push_back({surface, 0, (float)scale});
+        it = v.paint.end() - 1;
+    }
+    it->weight += (float(std::clamp(density, 0.0, 1.0)) - it->weight) * a;
+    it->scale = std::clamp(it->scale + ((float)scale - it->scale) * a, 0.05f, 20.0f);   // (a fresh patch: at once)
+    if (it->weight < kMinWeight) v.paint.erase(it);
 }
 
 Vec3 terrainNormal(const Mesh& m, const Vec3& center, Id face, const Vec3& toViewer, double radius) {
@@ -183,6 +205,7 @@ bool TerrainStroke::begin(Mesh& m, const Vec3& hit, Id face, const Vec3& toViewe
                 dir_ = a;
             }
     }
+    if (mode_ == TerrainMode::Water) dir_ = terrainVertical(dir_);   // (a pond is dug straight down)
     origin_ = hit;
     refine(m, hit, face);
     shareTextureAxis(m, face);
@@ -294,8 +317,8 @@ void TerrainStroke::bisect(Mesh& m, Id e) {
         for (const PaintWeight& w : m.vertices[end].paint) {
             auto& P = m.vertices[v].paint;
             auto it = std::find_if(P.begin(), P.end(), [&](const PaintWeight& x) { return x.material == w.material; });
-            if (it == P.end()) P.push_back({w.material, w.weight * 0.5f});
-            else it->weight += w.weight * 0.5f;
+            if (it == P.end()) P.push_back({w.material, w.weight * 0.5f, w.scale});
+            else it->weight += w.weight * 0.5f, it->scale = (it->scale + w.scale) * 0.5f;
         }
     m.splitEdge(e, v, &faces);
     // e now runs a-v; the second half v-b was appended.
@@ -366,7 +389,7 @@ void TerrainStroke::refine(Mesh& m, const Vec3& c, Id forceFace) {
     for (Id f = 0; f < nf; ++f) {
         if (!m.faces[f].alive || isTri(m, f)) continue;
         if (f != forceFace) {
-            if (mode_ != TerrainMode::Paint && std::fabs(m.faces[f].normal.dot(dir_)) < kFacingCos) continue;
+            if (mode_ != TerrainMode::Paint && mode_ != TerrainMode::Surface && std::fabs(m.faces[f].normal.dot(dir_)) < kFacingCos) continue;
             if (faceDistance(m, f, c) >= R) continue;
         }
         triangulateFace(m, f);
@@ -416,7 +439,8 @@ void TerrainStroke::apply(Mesh& m, const Vec3& c, double dt) {
     refine(m, c);
     const double R = brush_.radius;
     const double rate = brush_.force * dt;
-    if (rate <= 0 && mode_ != TerrainMode::Paint) return;
+    const bool painting = mode_ == TerrainMode::Paint || mode_ == TerrainMode::Surface;
+    if (rate <= 0 && !painting) return;
 
     // Only vertices surrounded by triangles move: anything shared with an
     // n-gon face stays put so that face stays planar.
@@ -433,7 +457,7 @@ void TerrainStroke::apply(Mesh& m, const Vec3& c, double dt) {
         for (const auto& h : F.holes) mark(h);
     }
 
-    if (mode_ == TerrainMode::Paint) {
+    if (painting) {
         paint(m, c, dt, movable);
         return;
     }
@@ -452,13 +476,20 @@ void TerrainStroke::apply(Mesh& m, const Vec3& c, double dt) {
         switch (mode_) {
         case TerrainMode::Raise: p += dir_ * step; break;
         case TerrainMode::Lower: p -= dir_ * step; break;
+        case TerrainMode::Water: {   // (down to a flat floor, never below it)
+            const double off = (p - origin_).dot(dir_) + waterDepth_;
+            if (off <= 1e-9) continue;
+            p -= dir_ * std::min(off, step * 2);
+            break;
+        }
         case TerrainMode::Flatten: {
             const double off = (p - origin_).dot(dir_);
             if (std::fabs(off) < 1e-9) continue;
             p -= dir_ * std::clamp(off, -step, step);
             break;
         }
-        case TerrainMode::Paint: break; // handled by paint()
+        case TerrainMode::Paint:
+        case TerrainMode::Surface: break; // handled by paint()
         }
         moved[v] = 1;
         any = true;
@@ -483,7 +514,8 @@ void TerrainStroke::paint(Mesh& m, const Vec3& c, double dt, const std::vector<c
         if (paintable[v] != 1 || !m.vertices[v].alive) continue;
         const double w = terrainFalloff((m.pos(v) - c).length(), R, brush_.hardness);
         if (w <= 0) continue;
-        paintVertex(m.vertices[v], paintMat_, kPaintRate * dt * w);
+        if (mode_ == TerrainMode::Surface) paintSurfaceVertex(m.vertices[v], paintMat_, kPaintRate * dt * w, surfDensity_, surfScale_);
+        else paintVertex(m.vertices[v], paintMat_, kPaintRate * dt * w, &overlay_);
         any = true;
     }
     if (any) m.touch();
