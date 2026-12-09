@@ -94,6 +94,14 @@ struct SurfaceProp {
     double sizeMin = 0.8, sizeMax = 1.25;       // times the size the generator makes it
     int variants = 4;                           // different ones made (and shared by all that are planted)
     uint32_t seed = 1;
+    // a component of the model (its uid) planted as it is, in place of a generator's (generator, kind, variants unused)
+    std::string component;
+    // its turn about each axis (X, Y, Z: Z up): random up to plus or minus `angle` degrees, or exactly `angle`
+    // (a tree: X and Y fixed at 0, Z random 180, so it stands up, turned any way)
+    bool random[3] = {false, false, true};
+    double angle[3] = {0, 0, 180};
+    bool followGround = false;   // stood square to the slope, not upright
+    bool collides = false;       // walked on and into (rocks), else only seen (trees, bushes)
     bool operator==(const SurfaceProp&) const = default;
 };
 
