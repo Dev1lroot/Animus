@@ -62,6 +62,11 @@ struct EntityProps {
     std::string startState; // empty = the first state
     std::string script;     // JavaScript; see core/Animation.h and io/EntityScript.h
     std::string shader;     // func_water: GLSL, how Spatia shows the world from inside it; empty = Strata's underwater look
+    // func_water: the colour of the water seen from inside it (uWaterColor; off: the water's material's colour)
+    // and how far one sees through it (uVisibility), in metres.
+    bool waterTinted = false;
+    Color waterColor = Color::rgb8(40, 110, 130);
+    double waterVisibility = 16;
     // Game Mode: it falls, slides and tumbles as a rigid body.
     bool physics = false;
     double mass = 10;     // kg
