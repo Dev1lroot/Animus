@@ -61,6 +61,7 @@ struct EntityProps {
     std::vector<EntityTarget> targets; // which entities fire() triggers, and when
     std::string startState; // empty = the first state
     std::string script;     // JavaScript; see core/Animation.h and io/EntityScript.h
+    std::string shader;     // func_water: GLSL, how Spatia shows the world from inside it; empty = Strata's underwater look
     // Game Mode: it falls, slides and tumbles as a rigid body.
     bool physics = false;
     double mass = 10;     // kg
