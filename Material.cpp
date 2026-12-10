@@ -150,6 +150,8 @@ const char* surfaceShaderTemplate() {
 //
 //   s.albedo, s.metallic, s.roughness, s.normal, s.emission, s.ao, s.alpha
 //   read only: s.uv, s.worldPos, s.viewDir
+//   Forma's coordinates everywhere (Forma, Materia, Spatia): Z is up, so the
+//   ground is s.worldPos.xy and "up" is vec3(0, 0, 1)
 //   maps: _BaseMap _NormalMap _MetallicMap _RoughnessMap _OcclusionMap
 //         _HeightMap _EmissionMap _OpacityMap   and _Time (seconds)
 //
