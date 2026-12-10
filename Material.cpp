@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <regex>
 #include <sstream>
 
@@ -144,6 +145,69 @@ std::vector<ShaderProp> parseShaderProps(const std::string& source) {
     return out;
 }
 
+namespace {
+// The code with its comments blanked (newlines kept), so searches and brace counts see only code.
+std::string withoutComments(const std::string& s) {
+    std::string out = s;
+    for (size_t i = 0; i + 1 < out.size(); ++i) {
+        if (out[i] == '/' && out[i + 1] == '/') {
+            while (i < out.size() && out[i] != '\n') out[i++] = ' ';
+        } else if (out[i] == '/' && out[i + 1] == '*') {
+            size_t j = i;
+            for (; j < out.size() && !(j > i + 1 && out[j - 1] == '*' && out[j] == '/'); ++j)
+                if (out[j] != '\n') out[j] = ' ';
+            if (j < out.size()) out[j] = ' ';
+            i = j;
+        }
+    }
+    return out;
+}
+} // namespace
+
+bool shaderDisplaces(const std::string& source) {
+    static const std::regex fn(R"(\bvoid\s+displace\s*\(\s*inout\s+Vertex\s+\w+\s*\)\s*\{)");
+    return std::regex_search(withoutComments(source), fn);
+}
+
+double shaderDisplaceDetail(const std::string& source, const std::map<std::string, std::array<float, 4>>& props) {
+    if (!shaderDisplaces(source)) return 0;
+    double d = 0.25;
+    for (const ShaderProp& p : parseShaderProps(source))
+        if (p.name == "_Detail" && p.components == 1) d = p.def[0];
+    if (auto it = props.find("_Detail"); it != props.end()) d = it->second[0];
+    return std::isfinite(d) ? std::clamp(d, 0.02, 10.0) : 0.25;
+}
+
+std::string shaderVertexCode(const std::string& source) {
+    const std::string code = withoutComments(source);
+    std::string out = source;
+    static const std::regex fn(R"(\bvoid\s+surface\s*\([^)]*\)\s*\{)");
+    for (std::sregex_iterator it(code.begin(), code.end(), fn), end; it != end; ++it) {
+        const size_t from = size_t(it->position());
+        size_t i = from + size_t(it->length());
+        for (int depth = 1; i < code.size() && depth > 0; ++i) depth += code[i] == '{' ? 1 : code[i] == '}' ? -1 : 0;
+        for (size_t k = from; k < i && k < out.size(); ++k)
+            if (out[k] != '\n') out[k] = ' ';
+    }
+    return out;
+}
+
+const char* shaderVertexDecls() {
+    return R"(uniform sampler2D _BaseMap, _NormalMap, _MetallicMap, _RoughnessMap, _OcclusionMap, _HeightMap, _EmissionMap, _OpacityMap;
+uniform float _Time;
+struct Vertex {
+    vec3 position;   // in the world, metres, Forma's coordinates (Z up)
+    vec3 normal;     // in the world, unit length
+    vec2 uv;         // the texture's coordinates
+    float pinned;    // 1 where the surface meets a wall or a hard edge (moved there, it would open a gap), else 0
+};
+struct Surface {
+    vec3 albedo; float metallic; float roughness; vec3 normal; vec3 emission; float ao; float alpha;
+    vec2 uv; vec3 worldPos; vec3 viewDir; float layer; float part; float seed; float height;
+};
+)";
+}
+
 const char* surfaceShaderTemplate() {
     return R"(// Custom surface shader (GLSL 3.30). Set the fields of `s`; lighting, shadows
 // and the sun are done for you, like a Unity surface shader.
@@ -164,6 +228,16 @@ void surface(inout Surface s) {
     // Using _Time keeps the view repainting, so this pulse is off to begin with:
     // s.emission += s.albedo * (0.5 + 0.5 * sin(_Time * _Speed));
 }
+
+// To move the surface itself (waves, a Height map), add a displace() function.
+// Its faces are then cut into small triangles, _Detail metres apart:
+//
+// uniform float _Detail;  // range(0.05, 2) default(0.25)
+// uniform float _Amount;  // range(0, 1) default(0.1)
+// void displace(inout Vertex v) {   // v.position, v.normal, v.uv, v.pinned
+//     float h = textureLod(_HeightMap, v.uv, 0.0).r - 0.5;
+//     v.position += v.normal * h * _Amount * (1.0 - v.pinned);
+// }
 )";
 }
 

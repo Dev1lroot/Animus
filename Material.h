@@ -199,6 +199,19 @@ struct ShaderProp {
     std::array<float, 4> def{0, 0, 0, 1};
 };
 std::vector<ShaderProp> parseShaderProps(const std::string& source);
+// A custom shader may move its surface's vertices as well as colour it: `void displace(inout Vertex v)` (waves, a
+// Height map). Flat faces have no vertices to move, so a material whose shader displaces has its faces cut finely
+// (core/SurfaceGen, as relief is cut) with this many metres between vertices: its `_Detail` property (a slider like any
+// other: `uniform float _Detail; // range(0.05, 2) default(0.25)`), else 0.25. 0: the shader doesn't displace.
+bool shaderDisplaces(const std::string& source);
+double shaderDisplaceDetail(const std::string& source, const std::map<std::string, std::array<float, 4>>& props);
+inline double shaderDisplaceDetail(const Material& m) { return m.customShader() ? shaderDisplaceDetail(m.shader, m.shaderProps) : 0.0; }
+// The shader's code for the vertex stage: its `surface()` blanked out (the fragment stage's: its derivatives and
+// discard are not allowed there), the rest (uniforms, helpers, displace()) kept, on the same lines.
+std::string shaderVertexCode(const std::string& source);
+// Declarations a vertex stage gives displace() (after its own inputs): the maps, _Time, Vertex and Surface. Every
+// renderer that runs Forma's shaders (Forma, Materia, Spatia) uses these, so the same code compiles in each.
+const char* shaderVertexDecls();
 // Starting point for a new custom shader.
 const char* surfaceShaderTemplate();
 

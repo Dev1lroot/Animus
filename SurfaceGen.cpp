@@ -209,10 +209,14 @@ size_t SurfaceOut::triangles() const {
     return n;
 }
 
+namespace {
+double displaceOf(const SurfaceMaterials& mats, int m) { return m >= 0 && mats.displace ? mats.displace(m) : 0.0; }
+} // namespace
+
 bool surfaceSideFront(const SurfaceMeshIn::FaceIn& f, const SurfaceMaterials& mats) {
     auto geo = [&](int m) {
         const SurfaceSpec* s = m >= 0 && mats.spec ? mats.spec(m) : nullptr;
-        return s && s->geometry();
+        return (s && s->geometry()) || displaceOf(mats, m) > 0;
     };
     if (geo(f.front)) return true;
     if (geo(f.back)) return false;
@@ -225,7 +229,7 @@ bool surfaceNeeded(const SurfaceMeshIn& in, const SurfaceMaterials& mats) {
     auto geo = [&](int m) {
         if (m < 0 || !seen.insert(m).second) return false;
         const SurfaceSpec* s = mats.spec(m);
-        return s && s->geometry();
+        return (s && s->geometry()) || displaceOf(mats, m) > 0;
     };
     for (const auto& f : in.faces)
         if (geo(f.front) || geo(f.back)) return true;
@@ -275,7 +279,8 @@ void generateSurface(const SurfaceMeshIn& in, const SurfaceMaterials& mats, Surf
         // faint edge of a painted patch stays flat)
         for (int m : ms) {
             const SurfaceSpec* s = specOf(m);
-            if (!s || !s->hasRelief()) continue;
+            const double shaderCut = displaceOf(mats, m);   // (its shader moves it: cut, not moved here)
+            if ((!s || !s->hasRelief()) && shaderCut <= 0) continue;
             float most = 0;
             for (int t : trisOf[f])
                 for (int v : in.tris[t].v) {
@@ -285,7 +290,8 @@ void generateSurface(const SurfaceMeshIn& in, const SurfaceMaterials& mats, Surf
             if (m == sideMat[f] && trisOf[f].empty()) most = 1;
             if (most < 0.1f) continue;
             relief[f] = 1;
-            const double d = std::max(s->detail, 0.01);
+            double d = s && s->hasRelief() ? std::max(s->detail, 0.01) : 1e300;
+            if (shaderCut > 0) d = std::min(d, std::max(shaderCut, 0.01));
             detail[f] = detail[f] > 0 ? std::min(detail[f], d) : d;
         }
     }
@@ -503,6 +509,7 @@ void generateSurface(const SurfaceMeshIn& in, const SurfaceMaterials& mats, Surf
                     sv.rest = rv[v].p;
                     sv.p = rv[v].p + dir[v] * disp[v];
                     sv.height = hn[v];
+                    sv.seed = pinned[v] ? 1.0f : 0.0f;   // (Vertex.pinned, for a shader's displace())
                     out.verts.push_back(sv);
                     out.paint.push_back(rv[v].paint);
                     outScale.push_back(rv[v].scale);

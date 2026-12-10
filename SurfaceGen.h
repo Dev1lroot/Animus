@@ -74,6 +74,9 @@ struct SurfaceMaterials {
     // a surface (Material::surfaceOnly): painted on, it only strews and grows; it doesn't take the place of the
     // material under it (that keeps all of its own things)
     std::function<bool(int material)> overlay;
+    // metres between vertices for a material whose own shader moves its surface (displace(): Material.h's
+    // shaderDisplaceDetail), 0 (or no function): it doesn't. Its faces are cut as relief is, but not moved here.
+    std::function<double(int material)> displace;
 };
 
 struct SurfaceVertex {
@@ -81,7 +84,8 @@ struct SurfaceVertex {
     Vec3 rest;           // where texture coordinates are taken (on the face as it was, for relief and layers)
     float layer = 0;     // 0 .. 1: the layer (layers), how high up a thing (things)
     float part = 0;      // 0 the surface, 1 a layer, 2 a thing, 3 a grass card (height: across it 0 .. 1, layer: up it)
-    float seed = 0;      // 0 .. 1, a thing's own random number
+    float seed = 0;      // 0 .. 1, a thing's own random number; a cut surface's vertex (part 0): 1 where it is pinned
+                         // (the cut part's edge, a hard edge), which a shader's displace() reads as Vertex.pinned
     float height = 0.5f; // the surface's height here, 0 .. 1 (stones' tops near 1, the cracks between them near 0)
     float cover = 1;     // how much of its material is here (painted materials: their weight)
 };

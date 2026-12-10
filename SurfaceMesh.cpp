@@ -74,8 +74,11 @@ bool generateMeshSurface(const Mesh& m, const std::vector<Material>& materials, 
                          SurfaceOut& out) {
     out = SurfaceOut();
     bool any = false;
-    for (const Material& mm : materials)
-        if (mm.surface.geometry()) any = true;
+    std::vector<double> displace(materials.size(), 0);   // (a shader that moves its surface: its faces cut for it)
+    for (size_t i = 0; i < materials.size(); ++i) {
+        displace[i] = shaderDisplaceDetail(materials[i]);
+        if (materials[i].surface.geometry() || displace[i] > 0) any = true;
+    }
     if (!any) return false;
     auto mat = [&](int i) -> const Material* { return i >= 0 && i < (int)materials.size() ? &materials[i] : nullptr; };
     SurfaceMeshIn in;
@@ -130,6 +133,7 @@ bool generateMeshSurface(const Mesh& m, const std::vector<Material>& materials, 
         const Material* mm = mat(i);
         return mm && mm->surfaceOnly;
     };
+    sm.displace = [&](int i) { return i >= 0 && i < (int)displace.size() ? displace[size_t(i)] : 0.0; };
     if (!surfaceNeeded(in, sm)) return false;
     generateSurface(in, sm, out);
     return true;
