@@ -8,6 +8,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace forma {
@@ -1066,7 +1067,10 @@ void Mesh::attachLyingEdges(const std::vector<Id>& candidates) {
 
 int Mesh::removeDegenerateFaces() {
     int removed = 0;
-    std::map<LoopKey, Id> seen;
+    // Faces by the hash of their loops' vertex sets; equal keys are compared
+    // in full (this runs after every edit: a big mesh has 100k+ faces).
+    std::unordered_map<uint64_t, std::vector<std::pair<LoopKey, Id>>> seen;
+    seen.reserve(faces.size());
     const double tiny = kTol * kTol * 0.01;
     for (Id f = 0; f < (Id)faces.size(); ++f) {
         Face& F = faces[f];
@@ -1077,6 +1081,10 @@ int Mesh::removeDegenerateFaces() {
         };
         // Repeated vertices in a row and dead vertices make no sense in a loop.
         auto clean = [&](std::vector<Id>& L) {
+            bool tidy = L.size() < 2 || L.front() != L.back();
+            for (size_t i = 0; i < L.size() && tidy; ++i)
+                tidy = L[i] >= 0 && L[i] < (Id)vertices.size() && vertices[L[i]].alive && (i == 0 || L[i] != L[i - 1]);
+            if (tidy) return; // (nearly always: nothing to copy)
             std::vector<Id> out;
             for (Id v : L) {
                 if (v < 0 || v >= (Id)vertices.size() || !vertices[v].alive) continue;
@@ -1098,13 +1106,20 @@ int Mesh::removeDegenerateFaces() {
                                          return sh == so;
                                      }),
                       F.holes.end());
-        if (std::set<Id>(F.outer.begin(), F.outer.end()).size() < 3) { kill(); continue; }
+        if (std::unique(so.begin(), so.end()) - so.begin() < 3) { kill(); continue; }
         if (faceArea(f) < tiny) { kill(); continue; }
         // The same loop twice facing the same way: one is a ghost.
         LoopKey k = canonicalKey(F.outer, F.holes);
-        auto it = seen.find(k);
-        if (it != seen.end() && faces[it->second].normal.dot(F.normal) > 0) { kill(); continue; }
-        seen[k] = f;
+        uint64_t h = 1469598103934665603ull;
+        for (const auto& L : k) {
+            for (Id v : L) h = (h ^ (uint64_t)(int64_t)v) * 1099511628211ull;
+            h = (h ^ 0xffffffffull) * 1099511628211ull; // loop separator
+        }
+        auto& bucket = seen[h];
+        auto it = std::find_if(bucket.begin(), bucket.end(), [&](const auto& e) { return e.first == k; });
+        if (it != bucket.end() && faces[it->second].normal.dot(F.normal) > 0) { kill(); continue; }
+        if (it != bucket.end()) it->second = f;
+        else bucket.emplace_back(std::move(k), f);
     }
     if (removed) {
         adjDirty_ = true;
@@ -1865,11 +1880,11 @@ int Mesh::alignVertices(const std::set<Id>& vertsIn, double step) {
             changes += (int)movedVerts.size();
             for (Id f = 0; f < (Id)faces.size(); ++f) {
                 if (!faces[f].alive) continue;
-                for (Id v : faceVertices(f))
-                    if (movedVerts.count(v)) {
-                        recomputeNormal(f);
-                        break;
-                    }
+                bool hit = false;
+                for (Id v : faces[f].outer) hit = hit || movedVerts.count(v);
+                for (const auto& h : faces[f].holes)
+                    for (Id v : h) hit = hit || movedVerts.count(v);
+                if (hit) recomputeNormal(f);
             }
             markGeometryMoved();
         }
@@ -1890,9 +1905,14 @@ int Mesh::alignVertices(const std::set<Id>& vertsIn, double step) {
     // 3. No point inside an edge: split the edge there. An edge lying over a
     // chain of others (the same line drawn twice, split differently) falls
     // apart into that chain's pieces, which already exist, and is gone.
+    auto loopSize = [&](Id f) {
+        size_t n = faces[f].outer.size();
+        for (const auto& h : faces[f].holes) n += h.size();
+        return (Id)n;
+    };
     std::vector<Id> faceLoopSize(faces.size(), 0);
     for (Id f = 0; f < (Id)faces.size(); ++f)
-        if (faces[f].alive) faceLoopSize[f] = (Id)faceVertices(f).size();
+        if (faces[f].alive) faceLoopSize[f] = loopSize(f);
     auto inside = [&](Id e, Id v) {
         const Edge& E = edges[e];
         if (E.has(v)) return false;
@@ -1956,7 +1976,7 @@ int Mesh::alignVertices(const std::set<Id>& vertsIn, double step) {
     std::vector<FaceSnapshot> snaps;
     std::vector<Plane> planes;
     for (Id f = 0; f < (Id)faces.size() && f < (Id)faceLoopSize.size(); ++f) {
-        if (!faces[f].alive || (Id)faceVertices(f).size() == faceLoopSize[f]) continue;
+        if (!faces[f].alive || loopSize(f) == faceLoopSize[f]) continue;
         std::set<uint64_t> seen;
         bool twice = false;
         auto scan = [&](const std::vector<Id>& L) {
