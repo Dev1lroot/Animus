@@ -28,6 +28,9 @@ uint64_t nextMeshRevision();
 struct TexMap {
     bool valid = false;
     Vec3 origin, u, v;
+    // One of a shared map (Texture > Shared UV Map): the faces it was made over show the texture as one
+    // surface. Painting another material rescales it to the new tile size instead of dropping it.
+    bool shared = false;
 };
 
 struct FaceSide {

@@ -26,6 +26,22 @@ TexMap explicitTexMap(const Face& f, bool frontSide, const Material* m);
 // or the map is singular; the map is then left as it was.
 bool moveTexMap(TexMap& map, const UvAffine& moved);
 
+// One texture map over several faces, as if they were one surface: the faces are unfolded flat across the
+// edges they share (from the first, whose mapping stays as it is), so the texture runs on over every edge
+// without a break. Where the faces close around (the inside of a hole, a ring, a band around a rounded box),
+// the texture is turned to run around and its tile stretched a little so a whole number of tiles goes around:
+// no seam where it meets itself. Both sides of each face get the map. `materials` gives the tile sizes.
+struct SharedUvResult {
+    int faces = 0;        // faces given the shared map
+    int surfaces = 0;     // separate pieces among them (each unfolded on its own)
+    int tilesAround = 0;  // closed around: how many tiles go around (0: open)
+    int tilesAround2 = 0; // closed around a second way (a torus): how many tiles that way
+};
+SharedUvResult shareTextureMap(Mesh& m, const std::set<Id>& faces, const std::vector<Material>& materials);
+// A side's map for another material: an explicit (not shared) one dropped, a shared one rescaled to the new
+// material's tile size (from the old one's).
+void retileSide(FaceSide& s, const Material* from, const Material* to);
+
 // A texture map within one plane: world position <-> texture coordinates.
 class PlaneTexMap {
 public:

@@ -175,8 +175,27 @@ struct ModelState {
 struct RenderStyle {
     // BoneWeights: the bone picked (Bones panel, Bone or Weight Paint tool) as a heat map over what it moves:
     // blue (none of it) .. green .. yellow .. red (all of it)
+    // Wireframe: no faces. Shaded: faces, drawn as colors/textures/shaders
+    // say. ShadedTextures and Monochrome are the older exclusive styles (files,
+    // scripts): normalizeFaceStyle() turns them into Shaded and the toggles.
     enum FaceStyle { Wireframe, HiddenLine, Shaded, ShadedTextures, Monochrome, BoneWeights };
-    FaceStyle faceStyle = ShadedTextures;
+    FaceStyle faceStyle = Shaded;
+    // What the faces show, each on its own (the Styles toolbar): the materials'
+    // colours (off: white fronts and the back colour), their images, and their
+    // surface shaders (PBR maps, waves, displacement; they need the images).
+    bool colors = true;
+    bool textures = true;
+    bool shaders = true;
+    void normalizeFaceStyle() {
+        if (faceStyle == ShadedTextures) colors = textures = true, faceStyle = Shaded;
+        else if (faceStyle == Monochrome) colors = textures = false, faceStyle = Shaded;
+    }
+    // A style that draws the faces in their materials (not wireframe, hidden
+    // line or the bone weight heat map).
+    bool materialFaces() const { return faceStyle == Shaded || faceStyle == ShadedTextures || faceStyle == Monochrome; }
+    bool showColors() const { return materialFaces() && colors && faceStyle != Monochrome; }
+    bool showTextures() const { return materialFaces() && faceStyle != Monochrome && (textures || faceStyle == ShadedTextures); }
+    bool showShaders() const { return shaders && showTextures() && showColors(); }
     bool xray = false;
     bool edges = true;
     bool backEdges = false;

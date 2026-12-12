@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "Components.h"
+#include "TextureMapping.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +19,28 @@ void bakeTransform(Mesh& m, const Mat4& xf) {
         if (m.vertices[v].alive) verts.insert(v);
     m.transformVertices(verts, xf, false);
     m.touch();
+}
+
+// Textured sides that use the default projection (world-aligned, in the coordinates of the mesh they are in)
+// get it as their own mapping, so the texture stays put on them when their geometry changes coordinates:
+// packed into a component, exploded out of it, opened for editing and closed again.
+void freezeProjections(Mesh& m, const ModelState& st, const std::set<Id>* only = nullptr) {
+    bool any = false;
+    auto one = [&](Id f) {
+        Face& F = m.faces[f];
+        if (!F.alive) return;
+        for (bool front : {true, false}) {
+            FaceSide& s = front ? F.front : F.back;
+            if (s.tex.valid || s.material < 0 || s.material >= (Id)st.materials.size() || !st.materials[s.material].hasTexture()) continue;
+            s.tex = explicitTexMap(F, front, &st.materials[s.material]);
+            any = true;
+        }
+    };
+    if (only)
+        for (Id f : *only) one(f);
+    else
+        for (Id f = 0; f < (Id)m.faces.size(); ++f) one(f);
+    if (any) m.touch();
 }
 
 void grow(Vec3& mn, Vec3& mx, bool& any, const Vec3& p) {
@@ -295,6 +318,7 @@ Id makeComponent(ModelState& st, const Selection& sel, const std::string& name) 
     ComponentDef def;
     def.name = uniqueComponentName(st, name.empty() ? std::string("Component") : name);
     def.uid = newComponentUid();
+    freezeProjections(top, st, &faces);
     if (!edges.empty()) appendMesh(def.mesh, top, Mat4::translation(-mn), &faces, &edges);
     const Id parentBefore = st.activeDef();
     st.defs.push_back(std::move(def));
@@ -347,7 +371,11 @@ void explodeInstance(ModelState& st, Id inst, Selection* out) {
     if (st.instances[inst].parent != st.activeDef()) closeAllComponents(st);
     const Instance I = st.instances[inst];
     const Mat4 place = I.xf * bakeOf(st, I.def).inverted();
-    appendMesh(st.activeMesh(), st.defs[I.def].mesh, place, nullptr, nullptr, true, out);
+    {
+        Mesh inside = st.defs[I.def].mesh; // (the definition itself unchanged: other placements share it)
+        freezeProjections(inside, st);
+        appendMesh(st.activeMesh(), inside, place, nullptr, nullptr, true, out);
+    }
     // What is inside comes out, as copies: other placements keep theirs.
     std::map<Id, Id> kids;
     std::set<Id> newKids;
@@ -635,6 +663,7 @@ bool moveLooseGeometryInto(ModelState& st, const std::vector<Id>& into) {
         if (!aliveInstance(st, i)) return false;
     if (st.mesh.aliveFaceCount() == 0 && st.mesh.aliveEdgeCount() == 0) return false;
     Mesh& dst = st.defs[st.instances[into.back()].def].mesh;
+    freezeProjections(st.mesh, st);
     appendMesh(dst, st.mesh, affineInverse(pathTransform(st, into)));
     dst.touch();
     Mesh& m = st.mesh;   // (emptied in place: what caches it by its revision sees the change)
@@ -656,6 +685,7 @@ void openComponent(ModelState& st, Id inst) {
     if (st.instances[inst].parent != st.activeDef()) return;
     const Mat4 xf = st.instances[inst].xf;
     const Id def = st.instances[inst].def;
+    if (!xf.isIdentity()) freezeProjections(st.defs[def].mesh, st);
     bakeTransform(st.defs[def].mesh, xf);
     st.defs[def].skeleton.transform(xf);
     for (Id c : childrenOf(st, def)) st.instances[c].xf = xf * st.instances[c].xf;
@@ -667,6 +697,7 @@ void closeComponent(ModelState& st) {
     if (st.editing == kNone) return;
     const Instance I = st.instances[st.editing];
     const Mat4 inv = I.xf.inverted();
+    if (!inv.isIdentity()) freezeProjections(st.defs[I.def].mesh, st); // (what was drawn while it was open)
     bakeTransform(st.defs[I.def].mesh, inv);
     st.defs[I.def].skeleton.transform(inv);
     for (Id c : childrenOf(st, I.def)) st.instances[c].xf = inv * st.instances[c].xf;
