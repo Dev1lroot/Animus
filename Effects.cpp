@@ -633,6 +633,7 @@ std::vector<int> faceAdjacencyFlat(const Surface& s, double cosTol = 1 - 1e-9, d
     auto sameSide = [](const FaceSide& a, const FaceSide& b) {
         if (a.material != b.material || a.tex.valid != b.tex.valid) return false;
         if (!a.tex.valid) return true;
+        if (a.tex.hasCorners() || b.tex.hasCorners()) return false; // (each its own corners: kept apart)
         return a.tex.origin.nearlyEquals(b.tex.origin) && a.tex.u.nearlyEquals(b.tex.u, 1e-9) && a.tex.v.nearlyEquals(b.tex.v, 1e-9);
     };
     for (int seed = 0; seed < nt; ++seed) {

@@ -38,6 +38,25 @@ struct SharedUvResult {
     int tilesAround2 = 0; // closed around a second way (a torus): how many tiles that way
 };
 SharedUvResult shareTextureMap(Mesh& m, const std::set<Id>& faces, const std::vector<Material>& materials);
+
+// How a texture is laid over faces (Texture > Map Texture). The texture has a frame in 3D, turned by
+// rotationDegrees (about X, then Y, then Z): its right (X), its up (Z) and the way it looks (Y).
+//   Surface: one surface, as shareTextureMap, but from the largest face with the texture upright in the frame;
+//            unfolded across the edges, then relaxed: joined along every edge (also over curves that do not unfold
+//            flat, where it is stretched a little instead), with wrap-around seams only where it closes round.
+//   Planar:  projected straight through along the frame's Y onto every face.
+//   Box:     each face projected along the frame axis it faces most.
+struct TextureProjection {
+    enum Mode { Surface, Planar, Box };
+    Mode mode = Surface;
+    Vec3 rotationDegrees;
+    double scale = 1;       // tiles this many times their material's size
+    bool keepFirst = false; // Surface: from the first face, keeping its own mapping (no frame, no scale)
+};
+SharedUvResult mapTexture(Mesh& m, const std::set<Id>& faces, const std::vector<Material>& materials, const TextureProjection& opt);
+// The worst break of the texture over the edges between these faces (in tiles, whole tiles not counted), and the
+// worst stretch of it on one face (1: none; 2: twice as long one way as the other).
+double textureSeamGap(const Mesh& m, const std::set<Id>& faces, const std::vector<Material>& materials, double* worstStretch = nullptr);
 // A side's map for another material: an explicit (not shared) one dropped, a shared one rescaled to the new
 // material's tile size (from the old one's).
 void retileSide(FaceSide& s, const Material* from, const Material* to);

@@ -140,12 +140,106 @@ Mat4 compose(const Vec3& pos, const Quat& q, const Vec3& s) {
 
 } // namespace
 
+Mat4 turnMatrix(const HandTurn& t, double fraction) {
+    return Mat4::translation(t.pivot) * Mat4::rotation(t.axis, t.angle * fraction) * Mat4::translation(-t.pivot);
+}
+
+void addTurn(std::vector<HandTurn>& turns, const HandTurn& t) {
+    if (std::fabs(t.angle) < 1e-12 || t.axis.length() < 1e-12) return;
+    HandTurn n = t;
+    n.axis = t.axis.normalized();
+    if (!turns.empty()) {
+        HandTurn& last = turns.back();
+        const double d = last.axis.dot(n.axis);
+        const Vec3 off = n.pivot - last.pivot;
+        const bool sameLine = std::fabs(std::fabs(d) - 1) < 1e-9 && (off - last.axis * off.dot(last.axis)).length() < 1e-7;
+        if (sameLine) {
+            last.angle += d > 0 ? n.angle : -n.angle;
+            if (std::fabs(last.angle) < 1e-12) turns.pop_back();
+            return;
+        }
+    }
+    turns.push_back(n);
+}
+
+bool turnOf(const Mat4& m, HandTurn& out) {
+    // Rigid only (no scale): its columns unit and at right angles.
+    Vec3 c[3];
+    for (int j = 0; j < 3; ++j) c[j] = Vec3(m.at(0, j), m.at(1, j), m.at(2, j));
+    for (int j = 0; j < 3; ++j)
+        if (std::fabs(c[j].length() - 1) > 1e-6 || std::fabs(c[j].dot(c[(j + 1) % 3])) > 1e-6) return false;
+    if (m.det3() < 0) return false;
+    double r[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) r[i][j] = m.at(i, j);
+    Quat q = quatFromRotation(r);
+    if (q.w < 0) q = {-q.w, -q.x, -q.y, -q.z};
+    const double s = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+    if (s < 1e-9) return false;
+    out.axis = Vec3(q.x, q.y, q.z) * (1 / s);
+    out.angle = 2 * std::atan2(s, q.w);
+    // The point it turns about: the axis through the fixed points of the part across the axis.
+    const Vec3 t(m.at(0, 3), m.at(1, 3), m.at(2, 3));
+    const Vec3 across = t - out.axis * t.dot(out.axis);
+    out.pivot = (across + out.axis.cross(across) * (1 / std::tan(out.angle / 2))) * 0.5;
+    return true;
+}
+
 Mat4 interpolateTransform(const Mat4& a, const Mat4& b, double t) {
     Vec3 pa, pb, sa, sb;
     Quat qa, qb;
     decompose(a, pa, qa, sa);
     decompose(b, pb, qb, sb);
     return compose(pa + (pb - pa) * t, slerp(qa, qb, t), sa + (sb - sa) * t);
+}
+
+double easeTween(TimelineKey::Easing e, double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    switch (e) {
+    case TimelineKey::EaseIn: return t * t;
+    case TimelineKey::EaseOut: return t * (2 - t);
+    case TimelineKey::EaseInOut: return t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    default: return t;
+    }
+}
+
+Mat4 preciseTransform(const Mat4& a, const Mat4& b, const std::vector<HandTurn>& turns, double t) {
+    if (t <= 0) return a;
+    if (t >= 1) return b;
+    // The turns, each so far through its angle, one after the other as they were made.
+    Mat4 P, full;
+    for (const HandTurn& h : turns) {
+        P = turnMatrix(h, t) * P;
+        full = turnMatrix(h) * full;
+    }
+    // Whatever else happened (a move; or, with no turns kept, all of it): blended in the thing's own frame, as
+    // Smooth does (its origin on a straight line, its rotation the shortest way). Nothing, if the turns are all.
+    const Mat4 rest = (full * a).inverted() * b;
+    return P * a * interpolateTransform(Mat4(), rest, t);
+}
+
+const char* transitionName(TimelineKey::Transition t) { return t == TimelineKey::Smooth ? "smooth" : "precise"; }
+const char* easingName(TimelineKey::Easing e) {
+    switch (e) {
+    case TimelineKey::EaseIn: return "in";
+    case TimelineKey::EaseOut: return "out";
+    case TimelineKey::EaseInOut: return "inOut";
+    default: return "linear";
+    }
+}
+bool transitionFromName(const std::string& s, TimelineKey::Transition& out) {
+    if (s == "smooth") out = TimelineKey::Smooth;
+    else if (s == "precise") out = TimelineKey::Precise;
+    else return false;
+    return true;
+}
+bool easingFromName(const std::string& s, TimelineKey::Easing& out) {
+    if (s == "linear") out = TimelineKey::Linear;
+    else if (s == "in") out = TimelineKey::EaseIn;
+    else if (s == "out") out = TimelineKey::EaseOut;
+    else if (s == "inOut") out = TimelineKey::EaseInOut;
+    else return false;
+    return true;
 }
 
 bool evaluateLayer(const TimelineLayer& l, double frame, TimelineKey& out) {
@@ -162,9 +256,9 @@ bool evaluateLayer(const TimelineLayer& l, double frame, TimelineKey& out) {
         return true;
     }
     const TimelineKey& b = l.keys[i + 1];
-    const double t = std::clamp((frame - a.frame) / double(std::max(1, b.frame - a.frame)), 0.0, 1.0);
+    const double t = easeTween(a.easing, (frame - a.frame) / double(std::max(1, b.frame - a.frame)));
     out = a;
-    out.xf = interpolateTransform(a.xf, b.xf, t);
+    out.xf = a.transition == TimelineKey::Precise ? preciseTransform(a.xf, b.xf, b.turns, t) : interpolateTransform(a.xf, b.xf, t);
     out.pos = a.pos + (b.pos - a.pos) * t;
     out.target = a.target + (b.target - a.target) * t;
     auto mix = [t](float x, float y) { return x + (y - x) * (float)t; };
@@ -193,6 +287,7 @@ bool applyKey(ModelState& st, const TimelineLayer& l, const TimelineKey& k) {
     if (!layerTargetAlive(st, l) || !keyDiffers(st, l, k)) return false;
     if (l.kind == TimelineLayer::Instance) {
         st.instances[l.target].xf = k.xf;
+        st.instances[l.target].turns.clear(); // (posed by the timeline: what was turned by hand is undone)
     } else {
         SceneObject& o = st.objects[l.target];
         o.pos = k.pos;
@@ -224,7 +319,36 @@ int setKey(TimelineLayer& l, const TimelineKey& k) {
         return at;
     }
     auto it = std::lower_bound(l.keys.begin(), l.keys.end(), k.frame, [](const TimelineKey& a, int f) { return a.frame < f; });
-    return (int)(l.keys.insert(it, k) - l.keys.begin());
+    const auto put = l.keys.insert(it, k); // (begin() only after: the insert may move the keys)
+    return (int)(put - l.keys.begin());
+}
+
+int recordKey(ModelState& st, TimelineLayer& l, int frame) {
+    const int before = l.keyBefore(frame), at = l.keyAt(frame);
+    TimelineKey k = captureKey(st, l, frame, before >= 0 ? l.keys[before].tween : true);
+    if (before >= 0) k.transition = l.keys[before].transition, k.easing = l.keys[before].easing;
+    if (l.kind == TimelineLayer::Instance && layerTargetAlive(st, l)) {
+        std::vector<HandTurn>& hand = st.instances[l.target].turns;
+        if (at >= 0) {
+            k.turns = l.keys[at].turns; // the way here stays; what was turned now comes on top
+            k.transition = l.keys[at].transition, k.easing = l.keys[at].easing, k.tween = l.keys[at].tween;
+        } else if (before >= 0 && before + 1 < (int)l.keys.size() && l.keys[before].tween) {
+            // Between two: the next keyframe's turns are this far made, the rest is left to it.
+            TimelineKey& next = l.keys[before + 1];
+            const double t0 = easeTween(l.keys[before].easing,
+                                        (frame - l.keys[before].frame) / double(std::max(1, next.frame - l.keys[before].frame)));
+            if (l.keys[before].transition == TimelineKey::Precise)
+                for (HandTurn& h : next.turns) {
+                    HandTurn part = h;
+                    part.angle *= t0;
+                    addTurn(k.turns, part);
+                    h.angle *= 1 - t0;
+                }
+        }
+        for (const HandTurn& h : hand) addTurn(k.turns, h);
+        hand.clear();
+    }
+    return setKey(l, k);
 }
 
 } // namespace forma

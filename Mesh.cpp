@@ -1425,8 +1425,8 @@ std::vector<Id> Mesh::pushPullFaces(const std::set<Id>& fs, double dist, bool ke
             Id g = findFace(P.inside + off, movedN);
             if (g == kNone) continue;
             FaceSide fr = P.front, bk = P.back;
-            if (fr.tex.valid) fr.tex.origin += off;
-            if (bk.tex.valid) bk.tex.origin += off;
+            if (fr.tex.valid) fr.tex.translate(off);
+            if (bk.tex.valid) bk.tex.translate(off);
             if (flipped) std::swap(fr, bk);
             faces[g].front = fr;
             faces[g].back = bk;
@@ -1547,8 +1547,8 @@ Id Mesh::pushPull(Id f, double dist, bool keepOriginal) {
     Id moved = addFaceRaw(newOuter, newHoles, flipMoved ? -n : n);
     if (moved != kNone) {
         FaceSide fr = F.front, bk = F.back;
-        if (fr.tex.valid) fr.tex.origin += off;
-        if (bk.tex.valid) bk.tex.origin += off;
+        if (fr.tex.valid) fr.tex.translate(off);
+        if (bk.tex.valid) bk.tex.translate(off);
         if (flipMoved) std::swap(fr, bk);
         faces[moved].front = fr;
         faces[moved].back = bk;
@@ -1692,10 +1692,7 @@ void Mesh::transformVertices(const std::set<Id>& verts, const Mat4& m, bool weld
         if (all) {
             for (FaceSide* s : {&F.front, &F.back}) {
                 if (s->axis.length2() > 0.5) s->axis = m.transformDir(s->axis).normalized();
-                if (!s->tex.valid) continue;
-                s->tex.origin = m.transformPoint(s->tex.origin);
-                s->tex.u = transformCovector(m, s->tex.u);
-                s->tex.v = transformCovector(m, s->tex.v);
+                if (s->tex.valid) s->tex.transform(m);
             }
             if (mirror) {
                 std::reverse(F.outer.begin(), F.outer.end());
@@ -2055,11 +2052,72 @@ void Mesh::compact(std::vector<Id>* vmapOut, std::vector<Id>* emapOut, std::vect
 // Texture coordinates
 // ---------------------------------------------------------------------------
 
+void TexMap::translate(const Vec3& d) {
+    origin += d;
+    for (Vec3& c : cornerPos) c += d;
+}
+
+void TexMap::transform(const Mat4& xf) {
+    origin = xf.transformPoint(origin);
+    u = transformCovector(xf, u);
+    v = transformCovector(xf, v);
+    for (Vec3& c : cornerPos) c = xf.transformPoint(c);
+}
+
+namespace {
+// The corner corrections blended at p: mean value coordinates over the corner loops (exact at a corner).
+Vec2 cornerCorrection(const TexMap& t, const Vec3& p) {
+    const size_t n = t.cornerPos.size();
+    for (size_t k = 0; k < n; ++k)
+        if ((t.cornerPos[k] - p).length2() < 1e-18) return t.cornerFix[k];
+    Vec3 nrm;
+    for (size_t k = 0; k < n; ++k) nrm += (t.cornerPos[k] - p).cross(t.cornerPos[(k + 1) % n] - p);
+    nrm = nrm.length2() > 0 ? nrm.normalized() : Vec3(0, 0, 1);
+    std::vector<int> loops = t.cornerLoops;
+    if (loops.empty()) loops = {(int)n};
+    std::vector<double> w(n, 0.0);
+    double sum = 0;
+    size_t start = 0;
+    for (int L : loops) {
+        if (L <= 0 || start + L > n) break;
+        std::vector<double> tanHalf(L);
+        for (int i = 0; i < L; ++i) {
+            const Vec3 a = t.cornerPos[start + i] - p, b = t.cornerPos[start + (i + 1) % L] - p;
+            const double cr = a.cross(b).dot(nrm), dt = a.dot(b), ra = a.length(), rb = b.length();
+            const double den = ra * rb + dt;
+            tanHalf[i] = std::fabs(den) > 1e-300 ? cr / den : 0;
+        }
+        for (int i = 0; i < L; ++i) {
+            const double r = (t.cornerPos[start + i] - p).length();
+            const double wi = (tanHalf[(i + L - 1) % L] + tanHalf[i]) / std::max(r, 1e-300);
+            w[start + i] = wi;
+            sum += wi;
+        }
+        start += L;
+    }
+    Vec2 out;
+    if (std::fabs(sum) < 1e-300) {
+        // (outside its corners, far off: by the inverse square of the distance)
+        double s2 = 0;
+        for (size_t k = 0; k < n; ++k) {
+            const double wk = 1 / std::max((t.cornerPos[k] - p).length2(), 1e-300);
+            out = out + t.cornerFix[k] * wk;
+            s2 += wk;
+        }
+        return out * (1 / s2);
+    }
+    for (size_t k = 0; k < n; ++k) out = out + t.cornerFix[k] * (w[k] / sum);
+    return out;
+}
+} // namespace
+
 Vec2 faceTexCoord(const Face& f, bool frontSide, const Vec3& p, const Material* m) {
     const FaceSide& s = frontSide ? f.front : f.back;
     if (s.tex.valid) {
         Vec3 d = p - s.tex.origin;
-        return {d.dot(s.tex.u), d.dot(s.tex.v)};
+        Vec2 uv(d.dot(s.tex.u), d.dot(s.tex.v));
+        if (s.tex.hasCorners()) uv = uv + cornerCorrection(s.tex, p);
+        return uv;
     }
     return projectedTexCoord(f, frontSide, p, m);
 }

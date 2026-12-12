@@ -31,6 +31,18 @@ struct TexMap {
     // One of a shared map (Texture > Shared UV Map): the faces it was made over show the texture as one
     // surface. Painting another material rescales it to the new tile size instead of dropping it.
     bool shared = false;
+    // Projected from a frame (Texture > Map Texture: planar or box): kept, rescaled, when painted over too.
+    bool projected = false;
+    // A UV map laid over curved faces as one surface: at each corner of the face (its position, the outer loop and
+    // then the holes, cornerLoops long each), how far the texture there is from the plane map above. Exact at the
+    // corners, blended between them, so neighbouring faces meet without a break. Empty: the plane map alone.
+    std::vector<Vec3> cornerPos;
+    std::vector<Vec2> cornerFix;
+    std::vector<int> cornerLoops;
+    bool hasCorners() const { return !cornerFix.empty() && cornerFix.size() == cornerPos.size(); }
+    // The geometry under it moved: by d, or by xf (and the map with it).
+    void translate(const Vec3& d);
+    void transform(const Mat4& xf);
 };
 
 struct FaceSide {

@@ -245,10 +245,7 @@ void appendMesh(Mesh& dst, const Mesh& src, const Mat4& xf, const std::set<Id>* 
         if (!identity)
             for (FaceSide* s : {&N.front, &N.back}) {
                 if (s->axis.length2() > 0.5) s->axis = xf.transformDir(s->axis).normalized();
-                if (!s->tex.valid) continue;
-                s->tex.origin = xf.transformPoint(s->tex.origin);
-                s->tex.u = transformCovector(xf, s->tex.u);
-                s->tex.v = transformCovector(xf, s->tex.v);
+                if (s->tex.valid) s->tex.transform(xf);
             }
         if (created) created->faces.insert(nf);
     }

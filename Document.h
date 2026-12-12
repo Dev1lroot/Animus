@@ -110,6 +110,8 @@ struct Instance {
     // Something to walk on and into (Game Mode, Spatia): off for what is only seen (grass, foliage, a sculpture
     // overhead). What is inside it goes with it.
     bool collides = true;
+    // Turned by hand since the Animator last posed it (for its next keyframe; not saved).
+    std::vector<HandTurn> turns;
 };
 
 // A light source, a camera or a spawn point placed in the world. A spawn point is where players come into the
