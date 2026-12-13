@@ -1,7 +1,8 @@
 # Animus: rules for working in this repository
 
 Animus is the engine underneath Forma (the modeller, ../Forma) and Spatia (the VR game, ../Spatia): Forma's geometry
-kernel (src/core) and the physics (src/physics, on Jolt Physics). Both build it from beside them.
+kernel (src/core), the physics (src/physics, on Jolt Physics) and the shading (src/render). Both build it from
+beside them.
 
 ## One engine for both
 
@@ -28,6 +29,17 @@ After a change, run `./build.sh test` here, then build and test both programs:
 - Physics.h (Game Mode's PhysicsWorld) follows a CollisionWorld on top of it, Z up.
 - Jolt Physics is Jorrit Rouwe's and its contributors', under the MIT licence. Keep its credit (README,
   PhysicsEngine::credit()) and its licence going with every copy (animus_copy_licenses).
+
+## The shading
+
+- render/Shading.h is GLSL 3.3 core text and plain C++; it makes no GL calls and includes no GL headers. Each program
+  puts the chunks together in the order the header gives, and sets the uniforms its own way.
+- Its GLSL is Z up. Spatia turns its Y up into Z up around it (its render.cpp: zUp, yUp).
+- Uniforms only of types both can set: Spatia's GL functions are listed in its engine/gl_functions.hpp, and it has
+  no glUniform4fv. Use float, vec3 and int or bool (glUniform1i), and float or vec3 arrays.
+- A program supplies what differs: an_shadowed(), an_sunShadow() and an_lightShadow().
+- A change to the look shows in both programs. Check Forma's pictures (`forma --thumbnail` of its samples and
+  examples, `--surface-samples`) before and after, and Spatia's (`spatia --screenshot`, on Vulkan and `--opengl`).
 
 ## Public repository
 

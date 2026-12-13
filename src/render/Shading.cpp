@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "render/Shading.h"
+
+#include "core/Document.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace animus::shading {
+
+const char* glslSurface() {
+    return R"(
+// What a material's own shader fills in (surface(inout Surface s)), and what its displace() gets (core/Material.h).
+struct Surface {
+    vec3 albedo;     // linear colour
+    float metallic;
+    float roughness;
+    vec3 normal;     // world space, unit length
+    vec3 emission;   // linear, added after lighting
+    float ao;
+    float alpha;
+    vec2 uv;
+    vec3 worldPos;
+    vec3 viewDir;    // towards the viewer
+    float layer;     // a layer over the surface: 0 at the bottom .. 1 the top one; a thing on it: how high up
+    float part;      // 0 the surface, 1 one of its layers (grass, moss), 2 a thing strewn on it (a rock, a tuft), 3 a grass card
+    float seed;      // a thing's own random number, 0 .. 1
+    float height;    // the surface's height here, 0 .. 1 (its relief: stones' tops high, the cracks low)
+};
+struct Vertex { vec3 position; vec3 normal; vec2 uv; float pinned; };
+// mt_tex() samples a map with the material's variation (its tiles shifted at random, blended so no seam shows and its
+// contrast kept); srf_hash and srf_noise are random numbers.
+uniform vec4 uVary;   // tiles shifted (1), their seed, colour variation 0 .. 1, its patches' size in tiles
+float srf_hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 srf_hash2(vec2 p) { return vec2(srf_hash(p), srf_hash(p + vec2(17.31, 5.17))); }
+// a grass card's blades (part 3): s across it 0 .. 1, t up it 0 .. 1, its own seed. 1 on a blade (shade: that
+// blade's own brightness), 0 between them
+float srf_blades(float s, float t, float seed, out float shade) {
+    float hit = 0.0;
+    shade = 1.0;
+    float px = fwidth(s) * 0.6;   // (a blade never thinner than about a pixel: far off they would vanish, not thin out)
+    for (int k = 0; k < 36; ++k) {
+        vec2 h = srf_hash2(vec2(float(k) * 1.618 + seed * 113.7, seed * 71.3 - float(k) * 0.37));
+        float h3 = srf_hash(vec2(float(k) * 7.13 + seed * 29.1, 3.7));
+        float top = 0.35 + 0.65 * h.y;
+        if (t > top) continue;
+        float q = t / top;
+        float x = 0.04 + 0.92 * h.x + (h3 - 0.5) * 0.25 * q * q;   // its root, and bending over to one side
+        float w = max(0.0075 * pow(1.0 - q, 0.6) + 0.001, px * (1.0 - q * 0.5));              // wide at its root, to a point
+        if (abs(s - x) < w) { hit = 1.0; shade = mix(0.85, 1.3, h3) * mix(1.0, 0.85, step(0.5, fract(h.x * 7.0)) * (1.0 - abs(s - x) / w)); }
+    }
+    return hit;
+}
+float srf_noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(srf_hash(i), srf_hash(i + vec2(1.0, 0.0)), f.x), mix(srf_hash(i + vec2(0.0, 1.0)), srf_hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+vec4 mt_tex(sampler2D t, vec2 uv) {
+    if (uVary.x < 0.5) return texture(t, uv);
+    vec2 dx = dFdx(uv), dy = dFdy(uv);
+    vec2 g = uv - 0.5, i = floor(g), f = smoothstep(0.2, 0.8, g - i);
+    vec2 sd = vec2(uVary.y, uVary.y * 1.7);
+    vec4 c00 = textureGrad(t, uv + srf_hash2(i + sd), dx, dy);
+    vec4 c10 = textureGrad(t, uv + srf_hash2(i + vec2(1.0, 0.0) + sd), dx, dy);
+    vec4 c01 = textureGrad(t, uv + srf_hash2(i + vec2(0.0, 1.0) + sd), dx, dy);
+    vec4 c11 = textureGrad(t, uv + srf_hash2(i + vec2(1.0, 1.0) + sd), dx, dy);
+    vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    vec4 c = c00 * w.x + c10 * w.y + c01 * w.z + c11 * w.w;
+    vec4 mean = textureLod(t, uv, 12.0);   // (blends keep the picture's contrast: no grey smudges where tiles meet)
+    return clamp(mean + (c - mean) * mix(1.0, inversesqrt(dot(w, w)), 0.75), 0.0, 1.0);
+}
+)";
+}
+
+const char* glslMask() {
+    return R"(
+// Texture Brush paint (core/PaintMask.h): a layer drawn over a face's painted tiles shows its material as much as the
+// mask says (over the materials below it, in id order, as maskLayerAlpha), or the colour painted over them.
+// uv: the texel on the face's mask (from its tiles' box); region: where its tiles are in the index (first, tiles
+// across, down); sel: the channel that is this layer's material; below: those that hold materials up to it (x < 0:
+// the layer is the colour painted over them).
+uniform bool uMask;
+uniform sampler2D uMaskTex;     // the page: its cover for a material's layer, its colour for the colour's
+uniform sampler2D uMaskIndex;   // the tiles' cells on it
+const float kMaskTileF = 64.0, kMaskCellF = 66.0, kMaskPageF = 2112.0;
+vec4 maskTexel(vec2 uv, vec4 region) {
+    vec2 tile = floor(uv / kMaskTileF);
+    if (tile.x < 0.0 || tile.y < 0.0 || tile.x >= region.y || tile.y >= region.z) return vec4(0.0);
+    int i = int(region.x) + int(tile.y) * int(region.y) + int(tile.x);
+    int w = textureSize(uMaskIndex, 0).x;
+    vec4 e = texelFetch(uMaskIndex, ivec2(i % w, i / w), 0);
+    if (e.a < 0.5) return vec4(0.0);
+    vec2 cell = floor(e.rg * 255.0 + 0.5);
+    // (level 0: the place on the page jumps from a tile to the next, which would make a level of detail of nothing)
+    return textureLod(uMaskTex, (cell * kMaskCellF + 1.0 + uv - tile * kMaskTileF) / kMaskPageF, 0.0);
+}
+vec4 maskPaint(vec4 c, vec2 uv, vec4 region, vec4 sel, vec4 below) {
+    if (!uMask) return c;
+    vec4 m = maskTexel(uv, region);
+    if (below.x < -0.5) return vec4(m.rgb, c.a * m.a);
+    float cum = dot(m, below) + max(0.0, 1.0 - (m.r + m.g + m.b + m.a));
+    return vec4(c.rgb, c.a * (cum > 1e-4 ? dot(m, sel) / cum : 0.0));
+}
+)";
+}
+
+const char* glslLights() {
+    return R"(
+// The scene's lights (the sun aside): the radiance arriving at p and the direction towards the light.
+uniform int uLightCount;
+uniform vec3 uLightPos[16];
+uniform vec3 uLightDir[16];     // towards the light (directional and spot)
+uniform vec3 uLightColor[16];
+uniform vec3 uLightParam[16];   // type (0 point, 1 spot, 2 directional), range, cosine of the cone's half
+uniform float uLightInner[16];  // a spot: the cosine where its edge starts fading
+vec3 lightAt(int i, vec3 p, out vec3 L) {
+    int type = int(uLightParam[i].x + 0.5);
+    if (type == 2) { L = uLightDir[i]; return uLightColor[i]; }
+    vec3 d = uLightPos[i] - p;
+    float dist = max(length(d), 1e-4);
+    L = d / dist;
+    float k = dist / max(uLightParam[i].y, 1e-3);
+    k = clamp(1.0 - k * k * k * k, 0.0, 1.0);
+    float a = k * k / max(dist * dist, 0.01);
+    if (type == 1) a *= smoothstep(uLightParam[i].z, uLightInner[i], dot(L, uLightDir[i]));
+    return uLightColor[i] * a;
+}
+)";
+}
+
+const char* glslEnvironment() {
+    return R"(
+// The sun and the sky (Environment)
+uniform vec3 uLight;          // towards the sun (or the modelling light)
+uniform bool uSunOn;
+uniform vec3 uSunColor; uniform vec3 uSkyAmbient; uniform vec3 uGroundAmbient;
+uniform vec3 uEnvSky; uniform vec3 uEnvHorizon; uniform vec3 uEnvGround;
+)";
+}
+
+const char* glslShade() {
+    return R"(
+uniform float uLayerDensity;  // the built-in grass: strands a texture tile across
+uniform bool uRelief;         // the surface is moved by its height (shade its cracks)
+const float PI = 3.14159265;
+vec3 lin(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
+vec3 unlin(vec3 c) { return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)); }
+
+// What the material's surface makes of s before its own shader runs: its colour varied in patches, its cracks in
+// shade, a strewn thing tinted (tint: linear), the built-in grass of a layer, a grass card's blades (ng: the ground's
+// normal, that the card is lit by).
+void srf_finish(inout Surface s, vec3 tint, vec3 ng) {
+    if (uVary.z > 0.0)   // (colour varied in patches across the surface)
+        s.albedo *= mix(1.0 - uVary.z * 0.45, 1.0 + uVary.z * 0.3, srf_noise(s.uv / max(uVary.w, 1e-3)) * 0.65 + srf_noise(s.uv / max(uVary.w, 1e-3) * 3.1) * 0.35);
+    if (uRelief && s.part < 0.5) s.ao *= mix(0.5, 1.0, smoothstep(0.0, 0.55, s.height));   // (its cracks in shade)
+    if (s.part > 1.5) s.albedo *= tint;   // (a thing: tinted)
+    if (s.part > 0.5 && s.part < 1.5) {
+        // a layer: the built-in grass, a strand in each cell of a fine grid, tapering to its own height; where the
+        // material is painted thinly, fewer strands. A shader of its own may draw anything else (s.layer, s.alpha).
+        vec2 g = s.uv * uLayerDensity;
+        vec2 cell = mod(floor(g), uLayerDensity);
+        vec2 f = fract(g) - 0.5 + (srf_hash2(cell + 3.7) - 0.5) * 0.5;
+        float top = 0.45 + 0.55 * srf_hash(cell);
+        float there = step(srf_hash(cell + 19.19), s.alpha);
+        float r = 0.36 * pow(max(1.0 - s.layer / top, 0.0), 0.7) + 0.04;   // (a strand: thick at its root, to a point)
+        s.alpha = (s.layer <= top && length(f) < r) ? there : 0.0;
+        s.ao *= mix(0.3, 1.0, s.layer);
+        s.albedo *= mix(0.8, 1.15, srf_hash(cell + 7.1));
+    }
+    if (s.part > 2.5) {
+        // a grass card: its blades, cut out of it; coloured as the ground where it stands, lighter to the tips, in
+        // its own shade at the roots (in place of the ground's occlusion map), lit with the ground's normal
+        float shade;
+        if (srf_blades(s.height, s.layer, s.seed, shade) < 0.5) discard;
+        s.albedo *= shade * mix(0.85, 1.1, s.layer);
+        s.albedo = mix(s.albedo, s.albedo * vec3(1.15, 1.08, 0.7), s.layer * s.layer * 0.5);
+        s.ao = mix(0.8, 1.0, s.layer);
+        s.alpha = 1.0;
+        s.normal = ng;
+    }
+}
+
+// The plain look (a material with no maps, shader nor surface of its own): its display colour lit by the sky above,
+// the ground's bounce, the sun and the lights. sky: how much of the sky reaches p (baked shadows), 1 all of it.
+vec3 an_plainLit(vec3 base, vec3 n, vec3 p, float sky) {
+    float diff = max(dot(n, uLight), 0.0);
+    vec3 extra = vec3(0.0);
+    for (int i = 0; i < uLightCount; ++i) {
+        vec3 L;
+        vec3 c = lightAt(i, p, L);
+        float nl = max(dot(n, L), 0.0);
+        if (nl > 0.0 && dot(c, c) > 1e-8) extra += c * nl * an_lightShadow(i, p, n);
+    }
+    if (uSunOn) {
+        vec3 lit = mix(uGroundAmbient, uSkyAmbient, n.z * 0.5 + 0.5) * sky;
+        float sh = diff > 0.0 ? an_sunShadow(p, n) : 1.0;
+        lit += uSunColor * diff * sh + extra;
+        return min(base * lit, vec3(1.0));
+    }
+    float light = 0.60 + 0.40 * diff;
+    if (an_shadowed()) light = 0.50 + 0.50 * diff * (diff > 0.0 ? an_sunShadow(p, n) : 1.0);
+    return min(base * (light * mix(0.6, 1.0, sky) + extra), vec3(1.0));
+}
+
+float distributionGGX(float NoH, float a) {
+    float a2 = a * a;
+    float d = NoH * NoH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-6);
+}
+float visibilitySmith(float NoV, float NoL, float a) {
+    float k = a * 0.5;
+    return 0.25 / max((NoV * (1.0 - k) + k) * (NoL * (1.0 - k) + k), 1e-4);
+}
+// one light's share: what is scattered (returned) and what is reflected (added to specular, whatever the opacity)
+vec3 directLight(vec3 radiance, vec3 L, vec3 N, vec3 V, vec3 albedo, vec3 F0, float metallic, float a, inout vec3 specular) {
+    float NoL = max(dot(N, L), 0.0);
+    if (NoL <= 0.0) return vec3(0.0);
+    vec3 H = normalize(L + V);
+    float NoV = max(dot(N, V), 1e-3), NoH = max(dot(N, H), 0.0), VoH = max(dot(V, H), 0.0);
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - VoH, 5.0);
+    vec3 spec = F * distributionGGX(NoH, a) * visibilitySmith(NoV, NoL, a);
+    // Scaled by PI so that a white surface facing a light of 1 comes out at 1.
+    specular += spec * PI * radiance * NoL;
+    return albedo * (1.0 - metallic) * (1.0 - F) * radiance * NoL;
+}
+
+// Physically based (metallic, roughness, GGX; the sky's gradient reflected): s lit at p, whose face's own normal is
+// ng, seen from V. The display colour, and how opaque it is (reflections stay at full strength on glass).
+vec4 an_shadePbr(Surface s, vec3 p, vec3 ng, vec3 V, float sky) {
+    vec3 N = normalize(s.normal);
+    float metallic = clamp(s.metallic, 0.0, 1.0);
+    float roughness = clamp(s.roughness, 0.045, 1.0);
+    float a = roughness * roughness;
+    vec3 albedo = max(s.albedo, vec3(0.0));
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    float NoV = max(dot(N, V), 1e-3);
+    vec3 specular = vec3(0.0);
+
+    // The plain look's display light, made linear: the light above the ambient keeps the same total at a surface
+    // facing it.
+    vec3 ambientDisplay = uSunOn ? mix(uGroundAmbient, uSkyAmbient, N.z * 0.5 + 0.5) : vec3(0.6);
+    vec3 sunDisplay = uSunOn ? uSunColor : vec3(0.4);
+    vec3 ambient = lin(ambientDisplay);
+    vec3 sun = lin(ambientDisplay + sunDisplay) - ambient;
+    float sh = dot(ng, uLight) > 0.0 ? an_sunShadow(p, ng) : 1.0;
+    vec3 color = directLight(sun * sh, uLight, N, V, albedo, F0, metallic, a, specular);
+    for (int i = 0; i < uLightCount; ++i) {
+        vec3 L;
+        vec3 c = lightAt(i, p, L);
+        if (dot(c, c) > 1e-8 && dot(ng, L) > 0.0) c *= an_lightShadow(i, p, ng);
+        color += directLight(c, L, N, V, albedo, F0, metallic, a, specular);
+    }
+
+    // Image based light from the sky gradient (Karis' analytic split-sum fit).
+    vec3 R = reflect(-V, N);
+    vec3 env = R.z >= 0.0 ? mix(uEnvHorizon, uEnvSky, pow(clamp(R.z, 0.0, 1.0), 0.45))
+                          : mix(uEnvHorizon, uEnvGround, clamp(-R.z * 6.0, 0.0, 1.0));
+    env = mix(lin(env), ambient, roughness * roughness);
+    vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(r.x * r.x, exp(-9.28 * NoV)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    color += albedo * (1.0 - metallic) * ambient * s.ao * sky + s.emission;
+    specular += env * (F0 * ab.x + ab.y) * s.ao * sky;
+
+    float alpha = clamp(s.alpha, 0.0, 1.0);
+    float reflected = clamp(max(specular.r, max(specular.g, specular.b)), 0.0, 1.0);
+    float outAlpha = alpha + reflected * (1.0 - alpha);
+    color = (color * alpha + specular) / max(outAlpha, 1e-3);
+    return vec4(unlin(color), outAlpha);
+}
+)";
+}
+
+const char* glslSky() {
+    return R"(
+// The sky and the ground seen along dir (unit, Z up), display colours: the reflected sky's gradient (uEnv*: dimmed at
+// night already), the sun's glow and disc.
+vec3 an_skyColor(vec3 dir) {
+    vec3 c;
+    if (dir.z >= 0.0) c = mix(uEnvHorizon, uEnvSky, pow(clamp(dir.z, 0.0, 1.0), 0.45));
+    else c = mix(mix(uEnvGround, uEnvHorizon, 0.35), uEnvGround, clamp(-dir.z * 6.0, 0.0, 1.0));
+    if (!uSunOn) return c;
+    float k = dot(dir, uLight);
+    if (dir.z >= 0.0) {   // (a soft glow around a disc brighter than anything near it)
+        float halo = pow(max(k, 0.0), 900.0) * 0.45 + pow(max(k, 0.0), 40.0) * 0.14;
+        c += uSunColor * halo;
+        float disc = smoothstep(0.99975, 0.99985, k);
+        c = mix(c, vec3(1.0, 1.0, 0.97), disc * step(0.001, uLight.z + 0.03));
+    } else {
+        c *= mix(0.85, 1.05, clamp(uLight.z * 1.5, 0.0, 1.0));
+    }
+    return c;
+}
+)";
+}
+
+Vec3 modellingLight() { return Vec3(-0.3, -0.6, 0.75).normalized(); }
+
+Environment environment(bool sunOn, const Vec3& sun, double intensity, const Color& sky, const Color& horizon, const Color& ground) {
+    Environment e;
+    e.sunOn = sunOn;
+    e.light = sunOn ? sun : modellingLight();
+    double keep = 1;
+    if (sunOn) {
+        // Warm and dim near the horizon, gone below it; the sky fades a little later.
+        const double h = e.light.z;
+        const double above = std::clamp((h + 0.02) / 0.12, 0.0, 1.0);
+        const double high = std::clamp(h / 0.35, 0.0, 1.0);
+        const double I = std::max(intensity, 0.0);
+        const Vec3 warm(1.0, 0.55, 0.28), white(1.0, 0.96, 0.86);
+        e.sunColor = lerp(warm, white, high) * (0.62 * I * above * above * (3 - 2 * above));
+        e.daylight = std::clamp((h + 0.12) / 0.45, 0.0, 1.0);
+        const double amb = 0.22 + 0.78 * e.daylight;
+        e.skyAmbient = Vec3(0.46, 0.50, 0.56) * amb;
+        e.groundAmbient = Vec3(0.36, 0.34, 0.30) * amb;
+        keep = 0.14 + 0.86 * e.daylight;
+    }
+    auto rgb = [&](const Color& c) { return Vec3(c.r * keep, c.g * keep, c.b * keep); };
+    e.envSky = rgb(sky), e.envHorizon = rgb(horizon), e.envGround = rgb(ground);
+    return e;
+}
+
+Environment environment(const RenderStyle& st) {
+    return environment(st.sun, st.sunDirection(), st.sunIntensity, st.skyColor, st.horizonColor, st.groundColor);
+}
+
+LightUniforms packLights(std::vector<Light> lights) {
+    lights.erase(std::remove_if(lights.begin(), lights.end(), [](const Light& l) { return !(l.intensity > 0); }), lights.end());
+    std::stable_sort(lights.begin(), lights.end(), [](const Light& a, const Light& b) {
+        const bool da = a.kind == Light::Directional, db = b.kind == Light::Directional;
+        return da != db ? da : a.intensity > b.intensity;
+    });
+    LightUniforms u;
+    u.count = std::min<int>((int)lights.size(), kMaxLights);
+    for (int i = 0; i < u.count; ++i) {
+        const Light& l = lights[i];
+        Vec3 d = -l.aim;
+        d = d.length2() > 1e-18 ? d.normalized() : Vec3(0, 0, 1);
+        const double half = std::clamp(l.coneAngle, 1.0, 179.0) * 0.5 * kPi / 180;
+        const double inner = half * (1 - std::clamp(l.softness, 0.0, 1.0));
+        const float k = (float)l.intensity;
+        const float vals[] = {(float)l.pos.x, (float)l.pos.y, (float)l.pos.z};
+        const float dirs[] = {(float)d.x, (float)d.y, (float)d.z};
+        const float cols[] = {l.color.r * k, l.color.g * k, l.color.b * k};
+        const float par[] = {l.kind == Light::Spot ? 1.0f : l.kind == Light::Directional ? 2.0f : 0.0f,
+                             (float)std::max(l.range, 1e-3), (float)std::cos(half)};
+        std::copy(vals, vals + 3, u.pos + i * 3);
+        std::copy(dirs, dirs + 3, u.dir + i * 3);
+        std::copy(cols, cols + 3, u.color + i * 3);
+        std::copy(par, par + 3, u.param + i * 3);
+        u.inner[i] = (float)std::cos(inner);
+    }
+    return u;
+}
+
+std::vector<Light> sceneLights(const std::vector<SceneObject>& objects) {
+    std::vector<Light> out;
+    for (const SceneObject& o : objects) {
+        if (!o.alive || o.hidden || !o.enabled || !o.isLight() || !(o.intensity > 0)) continue;
+        Light l;
+        l.kind = o.kind == SceneObject::SpotLight ? Light::Spot : o.kind == SceneObject::DirectionalLight ? Light::Directional : Light::Point;
+        l.pos = o.pos;
+        l.aim = o.aims() ? (o.target - o.pos) : Vec3(0, 0, -1);
+        l.color = o.color;
+        l.intensity = o.intensity, l.range = o.range, l.coneAngle = o.coneAngle, l.softness = o.softness;
+        out.push_back(l);
+    }
+    return out;
+}
+
+} // namespace animus::shading

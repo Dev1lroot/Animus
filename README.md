@@ -12,7 +12,14 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
   end. It steps at a fixed rate on a pool of threads, either way up (Spatia: Y; Forma: Z). Spatia's host runs every
   player's props on it, and Forma's Game Mode runs its physics entities.
 
-Shared graphics (one renderer for both) are to come.
+- **`src/render`** is how a surface is shaded (`render/Shading.h`), one look for both: the GLSL that lights a surface
+  (Forma's plain look, and its physically based one with the sky's reflection), the sun and the sky, the scene's
+  lights, Texture Brush paint and what a material's surface makes (tile variation, relief, grass). It also has the
+  numbers those shaders take (the sun's colour by its height, the lights packed). It makes no GL calls: Forma sets the
+  uniforms through Qt, and Spatia through GL 3.3 (over Vulkan). Each keeps its own extras around it (Forma's editor
+  styles and ray-traced shadows; Spatia's exposure, fog, baked shadows and skinning).
+
+One renderer for both (the meshes on the GPU, shadows, the rest of the frame) is to come.
 
 ## Using it
 

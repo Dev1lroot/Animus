@@ -50,7 +50,7 @@ function(animus_copy_licenses dir)
   configure_file("${ANIMUS_LICENSES}" "${dir}/JoltPhysics-LICENSE.txt" COPYONLY)
 endfunction()
 
-file(GLOB ANIMUS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/physics/*.cpp")
+file(GLOB ANIMUS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/physics/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/render/*.cpp")
 if(ANIMUS_SHARED)
   add_library(animus SHARED ${ANIMUS_SOURCES})
   set_target_properties(animus PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
