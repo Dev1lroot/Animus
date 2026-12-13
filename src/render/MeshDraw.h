@@ -44,6 +44,9 @@ struct DrawBatch {
     bool transparent = false;
     bool paint = false;      // a Texture Brush layer, blended over the faces below
     bool shell = false;      // a surface's layers or grass cards: alpha tested, cast no shadow
+    // what a surface made of it (a world's level of detail goes by it: SceneRenderer::setDetailReach): 0 none,
+    // 1 its layers (the colour seen from afar: always drawn), 2 grass cards, 3 strewn things
+    int surfaceKind = 0;
     bool oneSided = false;   // drawn on its front only
     bool bothSides = false;  // drawn once, not culled (grass cards)
     bool cutout = false;     // a cut-out material on a side

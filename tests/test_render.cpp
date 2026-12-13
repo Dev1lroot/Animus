@@ -2,6 +2,7 @@
 // render/Gpu.h, drawn offscreen and read back: Vulkan (the GPU's, and the CPU's llvmpipe when it is installed).
 #include "render/Gpu.h"
 #include "render/MeshDraw.h"
+#include "render/SceneRenderer.h"
 #include "render/Shading.h"
 
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <dlfcn.h>
 #endif
 #include <cstdlib>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -106,6 +108,67 @@ static void run(Device& d) {
         CHECK(near(px(rgba, w, 2, 26), 255, 255, 0));   // (v near 1: the top row's yellow)
     }
 
+    {   // arrays of single floats and ints, each element its own (as the materials' map strengths and flags)
+        PipelineDesc ad = pd;
+        ad.fragment = "uniform float uF[7];\nuniform int uI[7];\nin vec2 vUv;\nout vec4 fragColor;\n"
+                      "void main() { fragColor = vec4(uF[1], uF[5], uF[6], uI[3] == 1 && uI[0] == 0 ? 1.0 : 0.0); }\n";
+        ad.cull = Cull::None;
+        const Pipeline ap = d.createPipeline(ad, err);
+        CHECK(ap);
+        if (!ap) std::fprintf(stderr, "%s\n", err.c_str());
+        p.clear[0] = p.clear[1] = p.clear[2] = 0, p.clear[3] = 0;
+        d.beginPass(p);
+        d.bind(ap);
+        d.vertices(vb);
+        const float fs[7] = {0, 0.2f, 0, 0, 0, 0.6f, 1.0f}, is[7] = {0, 0, 0, 1, 0, 0, 0};
+        d.uniform("uF", fs, 1, 7);
+        d.uniform("uI", is, 1, 7);
+        d.draw(0, 3);
+        d.endPass();
+        d.finish();
+        CHECK(d.readPixels(color, rgba, w, h));
+        if (rgba.size() == 32 * 32 * 4) {
+            const uint8_t* q = px(rgba, w, 4, 4);
+            std::printf("arrays: %d %d %d %d\n", q[0], q[1], q[2], q[3]);
+            CHECK(near(q, 51, 153, 255) && q[3] == 255);
+        }
+        d.destroy(ap);
+    }
+
+    if (d.maxSamples() > 1) {   // multisampled: a triangle's slanted edge averaged into the plain target
+        TextureDesc md;
+        md.width = md.height = 32, md.target = true, md.samples = 4;
+        const gpu::Texture mc = d.createTexture(md);
+        md.format = Format::Depth32F;
+        const gpu::Texture mdp = d.createTexture(md);
+        CHECK(d.describe(mc).samples > 1);
+        PipelineDesc sd = pd;
+        sd.fragment = "in vec2 vUv;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(1.0); }\n";
+        sd.samples = d.describe(mc).samples;
+        const Pipeline sp = d.createPipeline(sd, err);
+        CHECK(sp);
+        Pass mp;
+        mp.color = mc, mp.depth = mdp, mp.resolve = color;
+        mp.clear[0] = mp.clear[1] = mp.clear[2] = 0, mp.clear[3] = 1;
+        d.beginPass(mp);
+        d.bind(sp);
+        d.vertices(vb);
+        d.draw(0, 3);
+        d.endPass();
+        d.finish();
+        CHECK(d.readPixels(color, rgba, w, h));
+        int between = 0, white = 0;
+        for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+            if (rgba[i] > 20 && rgba[i] < 235) ++between;
+            if (rgba[i] >= 250) ++white;
+        }
+        std::printf("multisampled: %d of the edge's pixels in between, %d white\n", between, white);
+        CHECK(between >= 16 && white > 300);
+        d.destroy(sp);
+        d.destroy(mc);
+        d.destroy(mdp);
+    }
+
     // the shared shading: a MeshDraw square, lit plain (render/Shading.h), red, the sun straight above
     Mesh m;
     const Id a = m.addVertexRaw({-1, -1, 0}), b = m.addVertexRaw({1, -1, 0}), c = m.addVertexRaw({1, 1, 0}), e = m.addVertexRaw({-1, 1, 0});
@@ -163,6 +226,129 @@ static void run(Device& d) {
     d.finish();
 }
 
+// The scene renderer (render/SceneRenderer.h): a red box standing on the ground, drawn into a texture with shadows,
+// ambient occlusion and the cinematic style's ray traced shadows; then a material's own shader, and Bake Materials.
+static void runScene(Device& d) {
+    Document doc;
+    Material red;
+    red.color = Color::rgb8(220, 30, 30);
+    doc.state.materials.push_back(red);
+    Mesh& m = doc.state.mesh;
+    const Vec3 c[8] = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}, {-1, -1, 2}, {1, -1, 2}, {1, 1, 2}, {-1, 1, 2}};
+    Id v[8];
+    for (int i = 0; i < 8; ++i) v[i] = m.addVertexRaw(c[i]);
+    const int quads[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
+    for (const auto& q : quads) {
+        std::vector<Id> loop = {v[q[0]], v[q[1]], v[q[2]], v[q[3]]};
+        for (int i = 0; i < 4; ++i) m.addEdgeRaw(loop[i], loop[(i + 1) % 4]);
+        Vec3 n = (c[q[1]] - c[q[0]]).cross(c[q[2]] - c[q[0]]).normalized();
+        const Id f = m.addFaceRaw(loop, {}, n);
+        if (f != kNone) m.faces[f].front.material = 0;
+    }
+    m.touch();
+    doc.style.showAxes = doc.style.showObjects = false;
+    doc.style.shadows = true;
+    doc.style.ambientOcclusion = true;
+
+    SceneRenderer r(d, nullptr);
+    std::string log;
+    const bool ready = r.initialize(&log);
+    CHECK(ready);
+    if (!ready) {
+        std::fprintf(stderr, "%s\n", log.c_str());
+        return;
+    }
+    TextureDesc td;
+    td.width = td.height = 96, td.target = true;
+    SceneRenderer::Target t;
+    t.color = d.createTexture(td);
+    td.format = Format::Depth32F;
+    t.depth = d.createTexture(td);
+    Camera cam;
+    cam.setViewport(96, 96);
+    cam.eye = Vec3(6, -8, 5);
+    cam.target = Vec3(0, 0, 1);
+    cam.setSceneRadius(Vec3(0, 0, 1), 2);
+    auto shot = [&](std::vector<uint8_t>& rgba) {
+        r.render(doc, cam, Preview(), 1.0, t);
+        d.finish();
+        int w = 0, h = 0;
+        return d.readPixels(t.color, rgba, w, h) && w == 96 && h == 96;
+    };
+    std::vector<uint8_t> rgba;
+    CHECK(shot(rgba));
+    const uint8_t* mid = px(rgba, 96, 48, 48);
+    CHECK(mid[0] > 90 && mid[0] > mid[1] * 2 && mid[0] > mid[2] * 2);   // (the box: red, lit)
+    const uint8_t* top = px(rgba, 96, 48, 94);
+    CHECK(top[0] > 180 && top[1] > 180 && top[2] > 180);              // (the hazy horizon above it)
+    const uint8_t* ground = px(rgba, 96, 4, 4);
+    CHECK(ground[0] > 60 && std::abs(ground[0] - ground[1]) < 40);     // (the ground below: not red)
+
+    {   // looking at the sun: its disc in the middle; then Game Mode's soft shadows: the box's shadow on the ground
+        const Camera was = cam;
+        doc.style.sunAzimuth = 0, doc.style.sunAltitude = 20;
+        cam.eye = Vec3(2, -6, 2);
+        cam.target = cam.eye + doc.style.sunDirection();
+        CHECK(shot(rgba));
+        const uint8_t* sun = px(rgba, 96, 48, 48);
+        std::printf("towards the sun: %d %d %d\n", sun[0], sun[1], sun[2]);
+        CHECK(sun[0] > 240 && sun[1] > 235 && sun[2] > 200);
+        cam = was;
+        for (int soft = 0; soft < 2; ++soft) {
+            r.setSoftShadows(soft == 1, 10.0);
+            CHECK(shot(rgba));
+            const Vec3 h = Vec3(doc.style.sunDirection().x, doc.style.sunDirection().y, 0).normalized();
+            double sx, sy, lx, ly;
+            cam.project(Vec3(0, 0, 0) - h * 2.2, sx, sy);
+            cam.project(Vec3(0, 0, 0) + Vec3(-h.y, h.x, 0) * 3.0 - h * 2.2, lx, ly);   // (beside the shadow)
+            const uint8_t* sh = px(rgba, 96, std::clamp(int(sx), 0, 95), std::clamp(95 - int(sy), 0, 95));
+            const uint8_t* li = px(rgba, 96, std::clamp(int(lx), 0, 95), std::clamp(95 - int(ly), 0, 95));
+            std::printf("%s shadows: ground in the shadow %d, in the sun %d\n", soft ? "soft" : "sharp", sh[1], li[1]);
+            CHECK(sh[1] + 15 < li[1]);
+        }
+        r.setSoftShadows(false);
+        doc.style = RenderStyle();
+        doc.style.showAxes = doc.style.showObjects = false;
+        doc.style.shadows = true;
+        doc.style.ambientOcclusion = true;
+    }
+
+    doc.style.cinematic = true;   // ray traced shadows and light rays
+    CHECK(shot(rgba));
+    mid = px(rgba, 96, 48, 48);
+    CHECK(mid[0] > 70 && mid[0] > mid[1] * 2);
+
+    // a material's own shader (physically based, the surface green), drawn instead of the plain look
+    doc.style.cinematic = false;
+    doc.state.materials[0].shader = "void surface(inout Surface s) { s.albedo = vec3(0.0, 0.8, 0.0); }";
+    doc.state.materials[0].shaderOn = true;
+    ++doc.materialsRevision;
+    std::string slog;
+    CHECK(r.compileSurfaceShader(doc.state.materials[0].shader, &slog));
+    if (!slog.empty()) std::fprintf(stderr, "%s\n", slog.c_str());
+    CHECK(!r.compileSurfaceShader("void surface(inout Surface s) { s.albedo = nonsense; }", &slog) && !slog.empty());
+    CHECK(shot(rgba));
+    mid = px(rgba, 96, 48, 48);
+    CHECK(mid[1] > mid[0] + 30 && mid[1] > mid[2] + 30);
+
+    // Bake Materials: one triangle over the whole page, its albedo green
+    SceneRenderer::BakeBatch bb;
+    bb.material = 0;
+    const float corners[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (const auto& k : corners) {
+        const float vert[SceneRenderer::kBakeStride] = {k[0], k[1], 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0.5f,
+                                                        (k[0] + 1) * 0.5f, (k[1] + 1) * 0.5f};
+        bb.verts.insert(bb.verts.end(), vert, vert + SceneRenderer::kBakeStride);
+    }
+    std::array<std::vector<uint8_t>, 5> pages;
+    CHECK(r.bakePage(doc, 16, {bb}, pages, 1));
+    CHECK(pages[0].size() == 16 * 16 * 4 && pages[0][1] > 150 && pages[0][0] < 40);
+
+    r.cleanup();
+    d.destroy(t.color), d.destroy(t.depth);
+    d.finish();
+}
+
 #if defined(__linux__)
 // OpenGL 3.3 core without a window: EGL's pbuffer (Mesa's or the GPU's), for the OpenGL backend
 static std::unique_ptr<Device> openGLHeadless(std::string& err) {
@@ -202,7 +388,26 @@ static std::unique_ptr<Device> openGLHeadless(std::string& err) {
 }
 #endif
 
+// a cut-out's see-through pixels take the colour of the opaque ones near them (its mipmaps then keep its colour)
+static void testBleed() {
+    std::vector<uint8_t> px(4 * 4 * 4, 0);
+    for (int i = 0; i < 16; ++i) px[size_t(i) * 4 + 0] = px[size_t(i) * 4 + 1] = px[size_t(i) * 4 + 2] = 255;   // (white, unseen)
+    auto set = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+        uint8_t* p = &px[size_t(y * 4 + x) * 4];
+        p[0] = r, p[1] = g, p[2] = b, p[3] = 255;
+    };
+    set(0, 0, 20, 100, 30);   // (two needles, green)
+    set(3, 3, 40, 120, 50);
+    animus::bleedTransparent(px, 4, 4);
+    bool green = true;
+    for (int i = 0; i < 16; ++i) green = green && px[size_t(i) * 4 + 1] > px[size_t(i) * 4] + 40 && px[size_t(i) * 4 + 1] > px[size_t(i) * 4 + 2] + 40;
+    CHECK(green);
+    CHECK(px[0] == 20 && px[1] == 100 && px[3] == 255);   // (what shows, as it was)
+    CHECK(px[size_t(1) * 4 + 3] == 0);                    // (what doesn't, still see-through)
+}
+
 int main() {
+    testBleed();
     int ran = 0;
     if (!vulkanBuilt()) std::printf("Vulkan: not in this build\n");
     else for (bool software : {false, true}) {
@@ -217,12 +422,34 @@ int main() {
         }
         if (software && d->description().find("llvmpipe") == std::string::npos && ran) continue;   // (the same GPU again)
         run(*d);
+        runScene(*d);
         ++ran;
+        if (!software) {   // another device on this one's Vulkan device (a host's, as Spatia's): the same pictures
+            VulkanSetup sh;
+            CHECK(vulkanHandles(*d, sh.shared));
+            auto shared = createVulkan(sh, err);
+            CHECK(shared != nullptr);
+            if (shared) {
+                std::printf("%s\n", shared->description().c_str());
+                runScene(*shared);
+                // its textures' images, for the host to read
+                TextureDesc td;
+                td.target = true;
+                const gpu::Texture t = shared->createTexture(td);
+                uint64_t image = 0, view = 0;
+                int layout = -1;
+                CHECK(vulkanImage(*shared, t, image, view, layout) && image && view);
+                shared->destroy(t);
+                shared->finish();
+                shared.reset();   // (the device itself stays: d's)
+            }
+            run(*d);   // (and d still works)
+        }
     }
 #if defined(__linux__)
     {
         std::string err;
-        if (auto d = openGLHeadless(err)) run(*d);
+        if (auto d = openGLHeadless(err)) run(*d), runScene(*d);
         else std::printf("OpenGL: %s\n", err.c_str());
     }
 #endif

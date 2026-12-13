@@ -75,6 +75,13 @@ struct EntityProps {
     bool isEntity() const { return !classname.empty(); }
     // Anything that gets moving parts in Game Mode.
     bool isLive() const { return isEntity() || physics; }
+    // Still where it is, whatever its class: func_detail (trees, rocks the Surface Painter planted: drawn only while
+    // near enough, Spatia's level of detail) and func_water (a volume: swum in, never walked into)
+    bool still() const { return classname == "func_detail" || classname == "func_water"; }
+    bool water() const { return classname == "func_water"; }
+    bool detail() const { return classname == "func_detail"; }
+    // What Game Mode takes apart into moving parts (an entity that moves, or a body with physics)
+    bool moves() const { return (isEntity() && !still()) || physics; }
     bool operator==(const EntityProps&) const = default;
 };
 

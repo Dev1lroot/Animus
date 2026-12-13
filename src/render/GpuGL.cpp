@@ -3,6 +3,8 @@
 // getProc (GLFW's, Qt's context's), so it needs no loader and no GL headers of its own beyond these few declarations.
 #include "render/Gpu.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -44,9 +46,10 @@ enum : GLenum {
     GL_ACTIVE_UNIFORMS = 0x8B86,
     GL_FLOAT_MAT3 = 0x8B5B, GL_FLOAT_MAT4 = 0x8B5C, GL_INT = 0x1404, GL_BOOL = 0x8B56, GL_SAMPLER_2D = 0x8B5E, GL_SAMPLER_2D_ARRAY = 0x8DC1,
     GL_SAMPLER_2D_SHADOW = 0x8B62, GL_SAMPLER_2D_ARRAY_SHADOW = 0x8DC4,
-    GL_FRAMEBUFFER = 0x8D40, GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_DEPTH_ATTACHMENT = 0x8D00, GL_NONE = 0,
+    GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9, GL_TEXTURE_2D_MULTISAMPLE = 0x9100,
+    GL_MAX_SAMPLES = 0x8D57, GL_MAX_COLOR_TEXTURE_SAMPLES = 0x910E, GL_MAX_DEPTH_TEXTURE_SAMPLES = 0x910F, GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_DEPTH_ATTACHMENT = 0x8D00, GL_NONE = 0,
     GL_DEPTH_TEST = 0x0B71, GL_CULL_FACE = 0x0B44, GL_BLEND = 0x0BE2, GL_SCISSOR_TEST = 0x0C11, GL_POLYGON_OFFSET_FILL = 0x8037,
-    GL_BACK = 0x0405, GL_FRONT = 0x0404, GL_CCW = 0x0901,
+    GL_BACK = 0x0405, GL_FRONT = 0x0404, GL_CCW = 0x0901, GL_CW = 0x0900,
     GL_NEVER = 0x0200, GL_LESS = 0x0201, GL_EQUAL = 0x0202, GL_LEQUAL = 0x0203, GL_GREATER = 0x0204, GL_GEQUAL = 0x0206, GL_ALWAYS = 0x0207,
     GL_ZERO = 0, GL_ONE = 1, GL_SRC_ALPHA = 0x0302, GL_ONE_MINUS_SRC_ALPHA = 0x0303, GL_DST_COLOR = 0x0306,
     GL_COLOR_BUFFER_BIT = 0x4000, GL_DEPTH_BUFFER_BIT = 0x0100,
@@ -97,6 +100,7 @@ enum : GLenum {
     X(void, UniformMatrix3fv, (GLint, GLsizei, GLboolean, const GLfloat*))                                     \
     X(void, UniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat*))                                     \
     X(void, Uniform1i, (GLint, GLint))                                                                         \
+    X(void, Uniform1iv, (GLint, GLsizei, const GLint*))                                                                         \
     X(void, GenVertexArrays, (GLsizei, GLuint*))                                                               \
     X(void, DeleteVertexArrays, (GLsizei, const GLuint*))                                                      \
     X(void, BindVertexArray, (GLuint))                                                                         \
@@ -130,6 +134,9 @@ enum : GLenum {
     X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*))                               \
     X(void, PixelStorei, (GLenum, GLint))                                                                      \
     X(void, Finish, ())                                                                                        \
+    X(void, TexImage2DMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean))                       \
+    X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum))       \
+    X(void, GetIntegerv, (GLenum, GLint*))                                                                       \
     X(const unsigned char*, GetString, (GLenum))
 
 struct GL {
@@ -226,6 +233,8 @@ public:
         auto it = texs_.find(t.id);
         return it != texs_.end() ? it->second.desc : TextureDesc();
     }
+    int maxSamples() const override { return maxSamples_; }
+    void screenSize(int& w, int& h) const override { w = screenW_, h = screenH_; }
     Pipeline createPipeline(const PipelineDesc& d, std::string& error) override;
     void destroy(Pipeline h) override {
         auto it = pipes_.find(h.id);
@@ -247,11 +256,7 @@ public:
         if (inPass_) endPass();
     }
     void beginPass(const Pass& p) override;
-    void endPass() override {
-        inPass_ = false;
-        bound_ = nullptr;
-        gl_.Disable(GL_SCISSOR_TEST);
-    }
+    void endPass() override;
     void bind(Pipeline p) override;
     void vertices(Buffer b, size_t offset) override;
     void indices(Buffer b) override {
@@ -270,6 +275,7 @@ public:
         if (it != bound_->samplerAt.end()) bound_->textures[size_t(it->second)] = {t, s};
     }
     void cull(Cull c) override { setCull(c); }
+    void frontFace(bool clockwise) override { gl_.FrontFace(clockwise ? GL_CW : GL_CCW); }
     void depthBias(float constant, float slope) override {
         gl_.Enable(GL_POLYGON_OFFSET_FILL);
         gl_.PolygonOffset(slope, constant);
@@ -317,6 +323,9 @@ private:
     GPipe* bound_ = nullptr;
     bool inPass_ = false;
     int screenW_ = 0, screenH_ = 0;
+    int maxSamples_ = 1;
+    Pass pass_;            // (the pass drawn in: what it resolves into)
+    GLuint passFbo_ = 0;
     GLuint black2D_ = 0, blackArray_ = 0;
 };
 
@@ -347,6 +356,11 @@ bool GLDevice::init(const GLSetup& s, std::string& error) {
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl_.PixelStorei(GL_PACK_ALIGNMENT, 1);
     gl_.Enable(GL_PROGRAM_POINT_SIZE);
+    GLint ms = 1, mc = 1, md = 1;
+    gl_.GetIntegerv(GL_MAX_SAMPLES, &ms);
+    gl_.GetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &mc);
+    gl_.GetIntegerv(GL_MAX_DEPTH_TEXTURE_SAMPLES, &md);
+    maxSamples_ = std::clamp(std::min({ms, mc, md}), 1, 8);
     const uint8_t black[4] = {0, 0, 0, 0};
     gl_.GenTextures(1, &black2D_);
     gl_.BindTexture(GL_TEXTURE_2D, black2D_);
@@ -363,6 +377,18 @@ Texture GLDevice::createTexture(const TextureDesc& d, const void* pixels) {
     t.desc.width = std::max(1, d.width), t.desc.height = std::max(1, d.height);
     gl_.GenTextures(1, &t.name);
     const Formats f = glFormat(d.format);
+    if (d.samples > 1 && d.target && d.layers == 0) {   // (multisampled: drawn into, resolved, nothing more)
+        t.desc.samples = std::min(d.samples, maxSamples_);
+        if (t.desc.samples > 1) {
+            gl_.BindTexture(GL_TEXTURE_2D_MULTISAMPLE, t.name);
+            gl_.TexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, t.desc.samples, f.internal, t.desc.width, t.desc.height, 1);
+            t.desc.mipmaps = false;
+            const uint32_t id = next_++;
+            texs_[id] = t;
+            return {id};
+        }
+    }
+    t.desc.samples = 1;
     const GLenum target = d.layers > 0 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
     gl_.BindTexture(target, t.name);
     if (d.layers > 0)
@@ -477,7 +503,7 @@ GLuint GLDevice::fbo(Texture c, Texture d, int layer) {
         auto it = texs_.find(t.id);
         if (it == texs_.end()) return false;
         if (it->second.desc.layers > 0) gl_.FramebufferTextureLayer(GL_FRAMEBUFFER, at, it->second.name, 0, layer);
-        else gl_.FramebufferTexture2D(GL_FRAMEBUFFER, at, GL_TEXTURE_2D, it->second.name, 0);
+        else gl_.FramebufferTexture2D(GL_FRAMEBUFFER, at, it->second.desc.samples > 1 ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D, it->second.name, 0);
         return true;
     };
     const bool hasColor = attach(c, GL_COLOR_ATTACHMENT0);
@@ -493,8 +519,10 @@ void GLDevice::beginPass(const Pass& p) {
     inPass_ = true;
     bound_ = nullptr;
     int w = screenW_, h = screenH_;
+    pass_ = p;
+    passFbo_ = 0;
     if (p.color || p.depth) {
-        gl_.BindFramebuffer(GL_FRAMEBUFFER, fbo(p.color, p.depth, p.layer));
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, passFbo_ = fbo(p.color, p.depth, p.layer));
         const TextureDesc d = describe(p.color ? p.color : p.depth);
         w = d.width, h = d.height;
     } else {
@@ -507,6 +535,31 @@ void GLDevice::beginPass(const Pass& p) {
     if (p.clearColor) gl_.ClearColor(p.clear[0], p.clear[1], p.clear[2], p.clear[3]), gl_.ColorMask(1, 1, 1, 1), clear |= GL_COLOR_BUFFER_BIT;
     if (p.clearDepth) gl_.ClearDepth(p.clearDepthTo), gl_.DepthMask(1), clear |= GL_DEPTH_BUFFER_BIT;
     if (clear) gl_.Clear(clear);
+}
+
+void GLDevice::endPass() {
+    if (inPass_ && passFbo_ && pass_.color && (pass_.resolve || pass_.resolveScreen)) {   // (the samples averaged into one)
+        const TextureDesc d = describe(pass_.color);
+        GLuint to = 0;
+        int tw = d.width, th = d.height;
+        if (pass_.resolve) {
+            to = fbo(pass_.resolve, {}, 0);
+            const TextureDesc r = describe(pass_.resolve);
+            tw = r.width, th = r.height;
+        } else {
+            to = setup_.screen ? setup_.screen() : 0;
+            tw = screenW_, th = screenH_;
+        }
+        gl_.Disable(GL_SCISSOR_TEST);
+        gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, passFbo_);
+        gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
+        if (tw == d.width && th == d.height) gl_.BlitFramebuffer(0, 0, d.width, d.height, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    inPass_ = false;
+    bound_ = nullptr;
+    passFbo_ = 0;
+    gl_.Disable(GL_SCISSOR_TEST);
 }
 
 void GLDevice::bind(Pipeline h) {
@@ -561,7 +614,12 @@ void GLDevice::uniform(const char* name, const float* v, int floats, int count, 
     case GL_FLOAT_MAT4: gl_.UniformMatrix4fv(loc, count, 0, v); return;
     case GL_FLOAT_MAT3: gl_.UniformMatrix3fv(loc, count, 0, v); return;
     case GL_INT:
-    case GL_BOOL: gl_.Uniform1i(loc, int(v[0])); return;
+    case GL_BOOL: {   // (an array of them: each its own)
+        std::vector<GLint> n(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) n[size_t(i)] = GLint(v[size_t(i) * size_t(std::max(floats, 1))]);
+        gl_.Uniform1iv(loc, count, n.data());
+        return;
+    }
     default: break;
     }
     switch (floats) {

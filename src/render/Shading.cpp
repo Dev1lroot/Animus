@@ -142,6 +142,7 @@ uniform vec3 uEnvSky; uniform vec3 uEnvHorizon; uniform vec3 uEnvGround;
 const char* glslShade() {
     return R"(
 uniform float uLayerDensity;  // the built-in grass: strands a texture tile across
+uniform bool uMatte;          // no highlights nor reflections (foliage: lit as facing up, it would shine like a mirror)
 uniform bool uRelief;         // the surface is moved by its height (shade its cracks)
 const float PI = 3.14159265;
 vec3 lin(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
@@ -262,6 +263,7 @@ vec4 an_shadePbr(Surface s, vec3 p, vec3 ng, vec3 V, float sky) {
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
     color += albedo * (1.0 - metallic) * ambient * s.ao * sky + s.emission;
     specular += env * (F0 * ab.x + ab.y) * s.ao * sky;
+    if (uMatte) specular = vec3(0.0);   // (looked at across a forest towards the sun, every leaf glowed grey)
 
     float alpha = clamp(s.alpha, 0.0, 1.0);
     float reflected = clamp(max(specular.r, max(specular.g, specular.b)), 0.0, 1.0);

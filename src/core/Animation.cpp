@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <numeric>
+#include <set>
 
 namespace animus {
 
@@ -242,7 +244,7 @@ void collectPlain(ModelState& st, Id def, const Mat4& xf, Mesh& out, std::vector
         const Instance& I = st.instances[c];
         if (I.hidden) continue;
         const Mat4 cxf = xf * I.xf;
-        if (I.entity.isLive()) {
+        if (I.entity.moves()) {
             inner.push_back({c, cxf, scope});
         } else {
             Scope deeper = scope;
@@ -285,28 +287,48 @@ void expandEntity(ModelState& st, std::vector<AnimEntity>& out, Id source, const
     }
     Scope own = scope;
     own.emplace_back(out[self].occurrence, scopeName(st, source));
-    for (const std::vector<Id>& island : meshIslands(def.mesh)) {
+    // which piece each vertex, edge and face is in (one pass over the mesh, not one a piece: a component of a
+    // thousand pieces stays quick)
+    const std::vector<std::vector<Id>> islands = meshIslands(def.mesh);
+    std::vector<int> islandOf(def.mesh.vertices.size(), -1);
+    for (size_t i = 0; i < islands.size(); ++i)
+        for (Id v : islands[i])
+            if (v >= 0 && v < (Id)islandOf.size()) islandOf[size_t(v)] = int(i);
+    std::vector<std::set<Id>> islandFaces(islands.size()), islandEdges(islands.size());
+    for (Id f = 0; f < (Id)def.mesh.faces.size(); ++f) {
+        const Face& F = def.mesh.faces[f];
+        if (F.alive && !F.outer.empty() && F.outer[0] >= 0 && F.outer[0] < (Id)islandOf.size() && islandOf[size_t(F.outer[0])] >= 0)
+            islandFaces[size_t(islandOf[size_t(F.outer[0])])].insert(f);
+    }
+    for (Id e = 0; e < (Id)def.mesh.edges.size(); ++e) {
+        const Edge& E = def.mesh.edges[e];
+        if (E.alive && E.v[0] >= 0 && E.v[0] < (Id)islandOf.size() && islandOf[size_t(E.v[0])] >= 0)
+            islandEdges[size_t(islandOf[size_t(E.v[0])])].insert(e);
+    }
+    for (size_t i = 0; i < islands.size(); ++i) {
+        const std::vector<Id>& island = islands[i];
         AnimPart part;
         part.base = base;
-        // A copy with only this piece alive: vertex ids stay valid.
-        Mesh mesh = def.mesh;
-        std::vector<char> in(mesh.vertices.size(), 0);
-        for (Id v : island) in[v] = 1;
-        for (size_t v = 0; v < mesh.vertices.size(); ++v) mesh.vertices[v].alive = mesh.vertices[v].alive && in[v];
-        for (Edge& ed : mesh.edges) ed.alive = ed.alive && in[ed.v[0]];
-        for (Face& f : mesh.faces) f.alive = f.alive && !f.outer.empty() && in[f.outer[0]];
+        // this piece alone, its vertices numbered anew (vm: the component's numbers to the piece's)
+        Mesh mesh;
+        std::map<Id, Id> vm;
+        appendMesh(mesh, def.mesh, Mat4(), &islandFaces[i], &islandEdges[i], false, nullptr, &vm);
         part.rest.resize(mesh.vertices.size());
-        for (Id v = 0; v < (Id)mesh.vertices.size(); ++v) part.rest[v] = def.mesh.vertices[v].p;
+        for (Id v = 0; v < (Id)mesh.vertices.size(); ++v) part.rest[v] = mesh.vertices[v].p;
+        std::vector<Id> pieceVerts;   // (the piece's vertices, by its own numbers)
+        for (Id v : island)
+            if (auto it = vm.find(v); it != vm.end()) pieceVerts.push_back(it->second);
+        if (pieceVerts.empty()) continue;
         std::vector<Vec3> restPts;
-        for (Id v : island) restPts.push_back(part.rest[v]);
+        for (Id v : pieceVerts) restPts.push_back(part.rest[v]);
         double size = 0;
         for (const Vec3& p : restPts) size = std::max(size, (p - restPts[0]).length());
         for (const AnimState& s : def.states) {
             std::vector<Vec3> full = part.rest;
-            for (size_t k = 0; k < s.verts.size(); ++k)
-                if (s.verts[k] >= 0 && s.verts[k] < (Id)full.size()) full[s.verts[k]] = s.pos[k];
+            for (size_t k = 0; k < s.verts.size() && k < s.pos.size(); ++k)
+                if (auto it = vm.find(s.verts[k]); it != vm.end()) full[it->second] = s.pos[k];
             std::vector<Vec3> statePts;
-            for (Id v : island) statePts.push_back(full[v]);
+            for (Id v : pieceVerts) statePts.push_back(full[v]);
             double residual = 0;
             const Mat4 fit = fitRigid(restPts, statePts, &residual);
             const bool rigid = residual <= std::max(1e-6, size * 1e-5);
@@ -325,7 +347,7 @@ void expandEntity(ModelState& st, std::vector<AnimEntity>& out, Id source, const
         if (child.hidden) continue;
         Mesh merged;
         std::vector<Inner> inner;
-        if (child.entity.isLive()) {
+        if (child.entity.moves()) {
             inner.push_back({c, child.xf, own});
         } else {
             Scope deeper = own;
@@ -364,7 +386,7 @@ std::vector<AnimEntity> prepareEntities(ModelState& st) {
     for (Id i = 0; i < originalCount; ++i) {
         const Instance src = st.instances[i];
         if (!src.alive || src.hidden || src.parent != kNone || src.def < 0 || src.def >= (Id)st.defs.size()) continue;
-        if (src.entity.isLive()) {
+        if (src.entity.moves()) {
             expandEntity(st, out, i, src.xf, -1, -1, Mat4(), {}, occ);
             st.instances[i].alive = false;
             continue;

@@ -223,6 +223,7 @@ MeshDraw buildMeshDraw(const MeshDrawSource& src, const std::vector<Id>& faceLis
         e.texFront = e.texBack = mat && mat->hasTexture();
         e.advFront = e.advBack = mat && mat->advanced();
         e.shell = layer || pc.cards;
+        e.surfaceKind = layer ? 1 : pc.cards ? 2 : 3;
         e.oneSided = true;
         e.bothSides = pc.cards;
         e.phase = layer ? 3 : pc.cards ? 2 : 1;

@@ -16,7 +16,9 @@
 #ifdef ANIMUS_VULKAN
 #include "render/GpuShader.h"
 
+#ifndef ANIMUS_NO_VMA_IMPLEMENTATION   // (a host that compiles VMA itself: Spatia)
 #define VMA_IMPLEMENTATION
+#endif
 #define VMA_STATIC_VULKAN_FUNCTIONS 1
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
 #include <vulkan/vulkan.h>
@@ -128,6 +130,16 @@ class VulkanDevice final : public Device {
 public:
     ~VulkanDevice() override;
     bool init(const VulkanSetup& s, std::string& error);
+    void handles(VulkanSetup::Shared& o) const {
+        o.instance = instance_, o.physicalDevice = gpu_, o.device = device_, o.queue = queue_;
+        o.queueFamily = family_, o.wideLines = wideLines_, o.anisotropy = anisotropy_;
+    }
+    bool imageOf(Texture h, uint64_t& image, uint64_t& view, int& layout) {
+        auto it = texs_.find(h.id);
+        if (it == texs_.end()) return false;
+        image = uint64_t(it->second.image), view = uint64_t(it->second.view), layout = int(it->second.layout);
+        return true;
+    }
 
     Backend backend() const override { return Backend::Vulkan; }
     std::string description() const override { return desc_; }
@@ -138,6 +150,14 @@ public:
     Texture createTexture(const TextureDesc& d, const void* pixels) override;
     void updateTexture(Texture t, const void* pixels, int layer, int x, int y, int w, int h) override;
     void destroy(Texture t) override;
+    int maxSamples() const override { return maxSamples_; }
+    void screenSize(int& w, int& h) const override { w = screenW_, h = screenH_; }
+    void surfaceLost() override {
+        if (!surface_) return;
+        vkDeviceWaitIdle(device_);
+        destroySwapchain();
+        surface_ = VK_NULL_HANDLE;
+    }
     TextureDesc describe(Texture t) const override {
         auto it = texs_.find(t.id);
         return it != texs_.end() ? it->second.desc : TextureDesc();
@@ -157,6 +177,7 @@ public:
     void texture(const char* name, Texture t, const Sampler& s) override;
     void cull(Cull c) override;
     void depthBias(float constant, float slope) override;
+    void frontFace(bool clockwise) override;
     void scissor(int x, int y, int w, int h) override;
     void draw(int first, int count) override;
     void drawIndexed(int first, int count, int baseVertex) override;
@@ -180,6 +201,9 @@ private:
     void genMips(VkCommandBuffer cmd, Tex& t);
 
     VulkanSetup setup_;
+    bool owned_ = true;   // (the device and instance ours; false: VulkanSetup::shared's)
+    bool initShared(std::string& error);
+    bool finishInit(std::string& error);
     std::string desc_;
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
@@ -190,7 +214,9 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     PFN_vkCmdPushDescriptorSetKHR pushDescriptors_ = nullptr;
     bool wideLines_ = false, anisotropy_ = false;
+    std::map<std::pair<std::string, std::string>, CompiledShader> compiled_;   // by vertex and fragment source
     float maxAniso_ = 1;
+    int maxSamples_ = 1;
 
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
@@ -223,7 +249,10 @@ private:
 };
 
 VulkanDevice::~VulkanDevice() {
+    if (!device_ && !owned_) return;
     if (!device_) {
+        if (surface_ && setup_.destroySurface) setup_.destroySurface(instance_, uint64_t(surface_));
+        else if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
         if (instance_) vkDestroyInstance(instance_, nullptr);
         return;
     }
@@ -250,13 +279,18 @@ VulkanDevice::~VulkanDevice() {
     destroySwapchain();
     vkDestroyCommandPool(device_, pool_, nullptr);
     vmaDestroyAllocator(vma_);
+    if (!owned_) return;   // (the device and the instance are the host's)
     vkDestroyDevice(device_, nullptr);
-    if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    if (surface_) {
+        if (setup_.destroySurface) setup_.destroySurface(instance_, uint64_t(surface_));
+        else vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    }
     vkDestroyInstance(instance_, nullptr);
 }
 
 bool VulkanDevice::init(const VulkanSetup& s, std::string& error) {
     setup_ = s;
+    if (s.shared.device) return initShared(error);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "Animus";
     app.pEngineName = "Animus";
@@ -324,6 +358,10 @@ bool VulkanDevice::init(const VulkanSetup& s, std::string& error) {
     vkGetPhysicalDeviceFeatures(gpu_, &have);
     wideLines_ = have.wideLines, anisotropy_ = have.samplerAnisotropy;
     maxAniso_ = props.limits.maxSamplerAnisotropy;
+    {   // the most samples a target may have, colour and depth alike
+        const VkSampleCountFlags both = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts;
+        maxSamples_ = (both & VK_SAMPLE_COUNT_8_BIT) ? 8 : (both & VK_SAMPLE_COUNT_4_BIT) ? 4 : (both & VK_SAMPLE_COUNT_2_BIT) ? 2 : 1;
+    }
 
     const float prio = 1;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -350,6 +388,35 @@ bool VulkanDevice::init(const VulkanSetup& s, std::string& error) {
     vkGetDeviceQueue(device_, family_, 0, &queue_);
     pushDescriptors_ = PFN_vkCmdPushDescriptorSetKHR(vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
 
+    return finishInit(error);
+}
+
+// a device another made (VulkanSetup::shared): used, never destroyed
+bool VulkanDevice::initShared(std::string& error) {
+    const VulkanSetup::Shared& sh = setup_.shared;
+    if (!sh.instance || !sh.physicalDevice || !sh.device || !sh.queue) return error = "the shared Vulkan device is not all there", false;
+    owned_ = false;
+    instance_ = VkInstance(sh.instance);
+    gpu_ = VkPhysicalDevice(sh.physicalDevice);
+    device_ = VkDevice(sh.device);
+    queue_ = VkQueue(sh.queue);
+    family_ = sh.queueFamily;
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(gpu_, &props);
+    if (props.apiVersion < VK_API_VERSION_1_3) return error = "the shared device is not Vulkan 1.3", false;
+    desc_ = std::string("Vulkan ") + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." + std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) +
+            ": " + props.deviceName + " (shared)";
+    wideLines_ = sh.wideLines, anisotropy_ = sh.anisotropy;
+    maxAniso_ = props.limits.maxSamplerAnisotropy;
+    const VkSampleCountFlags both = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts;
+    maxSamples_ = (both & VK_SAMPLE_COUNT_8_BIT) ? 8 : (both & VK_SAMPLE_COUNT_4_BIT) ? 4 : (both & VK_SAMPLE_COUNT_2_BIT) ? 2 : 1;
+    pushDescriptors_ = PFN_vkCmdPushDescriptorSetKHR(vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
+    if (!pushDescriptors_) return error = "the shared device has no VK_KHR_push_descriptor", false;
+    return finishInit(error);
+}
+
+// what every device has of its own: the memory allocator, command buffers, fences (and the swapchain, with a window)
+bool VulkanDevice::finishInit(std::string& error) {
     VmaAllocatorCreateInfo aci{};
     aci.physicalDevice = gpu_;
     aci.device = device_;
@@ -549,6 +616,13 @@ bool VulkanDevice::beginFrame(int& width, int& height) {
     int w = 0, h = 0;
     if (setup_.size) setup_.size(w, h);
     swapAcquired_ = false;
+    if (!surface_ && setup_.surface && device_) {   // (a window whose surface was lost: its new one, if it has one yet)
+        surface_ = VkSurfaceKHR(setup_.surface(instance_));
+        VkBool32 present = VK_FALSE;
+        if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, family_, surface_, &present);
+        if (!present) surface_ = VK_NULL_HANDLE;
+        if (!surface_) return false;
+    }
     if (surface_) {
         if (!swapchain_ || int(swapExtent_.width) != w || int(swapExtent_.height) != h) {
             std::string err;
@@ -724,7 +798,11 @@ Texture VulkanDevice::createTexture(const TextureDesc& d, const void* pixels) {
     t.desc.width = std::max(1, d.width), t.desc.height = std::max(1, d.height);
     t.format = vkFormat(d.format);
     t.depth = d.format == Format::Depth32F;
-    t.mips = d.mipmaps && !t.depth ? mipLevels(t.desc.width, t.desc.height) : 1;
+    t.desc.samples = d.target && d.layers == 0 ? std::clamp(d.samples, 1, maxSamples_) : 1;
+    while (t.desc.samples & (t.desc.samples - 1)) --t.desc.samples;   // (2, 4 or 8)
+    const bool multi = t.desc.samples > 1;
+    if (multi) t.desc.mipmaps = false;
+    t.mips = t.desc.mipmaps && !t.depth ? mipLevels(t.desc.width, t.desc.height) : 1;
     const uint32_t layers = uint32_t(std::max(1, d.layers));
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -732,9 +810,9 @@ Texture VulkanDevice::createTexture(const TextureDesc& d, const void* pixels) {
     ici.extent = {uint32_t(t.desc.width), uint32_t(t.desc.height), 1};
     ici.mipLevels = uint32_t(t.mips);
     ici.arrayLayers = layers;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.samples = VkSampleCountFlagBits(t.desc.samples);
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.usage = multi ? 0 : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (d.target) ici.usage |= t.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo aci{};
@@ -824,7 +902,7 @@ void VulkanDevice::genMips(VkCommandBuffer cmd, Tex& t) {
 
 void VulkanDevice::updateTexture(Texture h, const void* pixels, int layer, int x, int y, int w, int hh) {
     auto it = texs_.find(h.id);
-    if (it == texs_.end() || !pixels) return;
+    if (it == texs_.end() || !pixels || it->second.desc.samples > 1) return;
     Tex& t = it->second;
     if (w < 0) w = t.desc.width - x;
     if (hh < 0) hh = t.desc.height - y;
@@ -883,7 +961,17 @@ VkSampler VulkanDevice::sampler(const Sampler& s, bool shadow) {
 Pipeline VulkanDevice::createPipeline(const PipelineDesc& d, std::string& error) {
     Pipe p;
     p.desc = d;
-    if (!compileShader(d.vertex, d.fragment, p.shader, error)) return {};
+    {   // (the same shaders in another pipeline's state: compiled once)
+        auto key = std::make_pair(d.vertex, d.fragment);
+        auto c = compiled_.find(key);
+        if (c == compiled_.end()) {
+            CompiledShader cs;
+            if (!compileShader(d.vertex, d.fragment, cs, error)) return {};
+            if (compiled_.size() > 256) compiled_.clear();
+            c = compiled_.emplace(std::move(key), std::move(cs)).first;
+        }
+        p.shader = c->second;
+    }
     for (size_t i = 0; i < p.shader.uniforms.size(); ++i) p.uniformAt[p.shader.uniforms[i].name] = i;
     for (size_t i = 0; i < p.shader.samplers.size(); ++i) p.samplerAt[p.shader.samplers[i].name] = i;
     p.block.assign(p.shader.blockSize, 0);
@@ -942,7 +1030,9 @@ Pipeline VulkanDevice::createPipeline(const PipelineDesc& d, std::string& error)
     rs.depthBiasEnable = d.depthBias;
     rs.lineWidth = 1;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    int samples = std::clamp(d.samples, 1, maxSamples_);
+    while (samples & (samples - 1)) --samples;   // (as a target's: 1, 2, 4 or 8)
+    ms.rasterizationSamples = VkSampleCountFlagBits(samples);
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = d.depthTest && d.depth != Format::None;
     ds.depthWriteEnable = d.depthWrite && d.depth != Format::None;
@@ -975,7 +1065,8 @@ Pipeline VulkanDevice::createPipeline(const PipelineDesc& d, std::string& error)
     VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cbs.attachmentCount = d.color != Format::None ? 1 : 0;
     cbs.pAttachments = &cb;
-    std::vector<VkDynamicState> dyn = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_DEPTH_BIAS};
+    std::vector<VkDynamicState> dyn = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_DEPTH_BIAS,
+                                         VK_DYNAMIC_STATE_FRONT_FACE};
     if (wideLines_) dyn.push_back(VK_DYNAMIC_STATE_LINE_WIDTH);
     VkPipelineDynamicStateCreateInfo dys{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dys.dynamicStateCount = uint32_t(dyn.size());
@@ -1041,7 +1132,7 @@ void VulkanDevice::beginPass(const Pass& p) {
     barrierAll(cmd);
     pass_ = p;
     Texture ct = p.color, dt = p.depth;
-    if (!ct) ct = screenColor_, dt = screenDepth_;
+    if (!ct && !dt) ct = screenColor_, dt = screenDepth_;   // (the screen; a depth texture alone: no colour)
     Tex* c = ct ? &texs_.at(ct.id) : nullptr;
     Tex* d = dt ? &texs_.at(dt.id) : nullptr;
     if (!p.color && !p.depth && !screenColor_) return;
@@ -1059,6 +1150,17 @@ void VulkanDevice::beginPass(const Pass& p) {
         ca.loadOp = p.clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         std::copy(p.clear, p.clear + 4, ca.clearValue.color.float32);
+        // (multisampled: averaged into another target, or the screen, at the pass's end)
+        Texture rt = p.resolve ? p.resolve : p.resolveScreen ? screenColor_ : Texture{};
+        if (c->desc.samples > 1 && rt) {
+            Tex& r = texs_.at(rt.id);
+            if (r.desc.target && r.desc.samples == 1 && r.desc.width == c->desc.width && r.desc.height == c->desc.height && r.format == c->format) {
+                transition(cmd, r, VK_IMAGE_LAYOUT_GENERAL);
+                ca.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+                ca.resolveImageView = r.desc.layers > 0 ? r.layerViews.at(0) : r.attachView;
+                ca.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            }
+        }
     }
     if (d) {
         transition(cmd, *d, VK_IMAGE_LAYOUT_GENERAL);
@@ -1100,6 +1202,7 @@ void VulkanDevice::bind(Pipeline h) {
     VkCommandBuffer cmd = frames_[cur_].draw;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bound_->pipeline);
     vkCmdSetCullMode(cmd, vkCull(bound_->desc.cull));
+    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_CLOCKWISE);
     vkCmdSetDepthBias(cmd, bound_->desc.depthBias ? 1.0f : 0.0f, 0, bound_->desc.depthBias ? 1.0f : 0.0f);
     if (wideLines_) vkCmdSetLineWidth(cmd, bound_->desc.lineWidth);
     bound_->dirty = true;
@@ -1159,6 +1262,10 @@ void VulkanDevice::texture(const char* name, Texture t, const Sampler& s) {
 
 void VulkanDevice::cull(Cull c) {
     if (inPass_) vkCmdSetCullMode(frames_[cur_].draw, vkCull(c));
+}
+
+void VulkanDevice::frontFace(bool clockwise) {   // (Vulkan's sense is the other: see createPipeline)
+    if (inPass_) vkCmdSetFrontFace(frames_[cur_].draw, clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
 }
 
 void VulkanDevice::depthBias(float constant, float slope) {
@@ -1261,7 +1368,7 @@ bool VulkanDevice::readPixels(Texture h, std::vector<uint8_t>& rgba, int& width,
     if (inPass_ || inFrame_) return false;
     if (!h) h = screenColor_;
     auto it = texs_.find(h.id);
-    if (it == texs_.end() || it->second.desc.format != Format::RGBA8) return false;
+    if (it == texs_.end() || it->second.desc.format != Format::RGBA8 || it->second.desc.samples > 1) return false;
     Tex& t = it->second;
     width = t.desc.width, height = t.desc.height;
     const size_t bytes = size_t(width) * size_t(height) * 4;
@@ -1316,6 +1423,18 @@ std::unique_ptr<Device> createVulkan(const VulkanSetup& s, std::string& error) {
     return d;
 }
 
+bool vulkanImage(Device& device, Texture t, uint64_t& image, uint64_t& view, int& layout) {
+    auto* v = dynamic_cast<VulkanDevice*>(&device);
+    return v && v->imageOf(t, image, view, layout);
+}
+
+bool vulkanHandles(Device& device, VulkanSetup::Shared& out) {
+    auto* v = dynamic_cast<VulkanDevice*>(&device);
+    if (!v) return false;
+    v->handles(out);
+    return true;
+}
+
 } // namespace animus::gpu
 
 #else
@@ -1326,6 +1445,8 @@ std::unique_ptr<Device> createVulkan(const VulkanSetup&, std::string& error) {
     error = "this build has no Vulkan";
     return nullptr;
 }
+bool vulkanImage(Device&, Texture, uint64_t&, uint64_t&, int&) { return false; }
+bool vulkanHandles(Device&, VulkanSetup::Shared&) { return false; }
 } // namespace animus::gpu
 
 #endif

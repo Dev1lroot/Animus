@@ -2,10 +2,14 @@
 #ifdef ANIMUS_VULKAN
 #include "render/GpuShader.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 #include <SPIRV/GlslangToSpv.h>
 
+#include <map>
 #include <mutex>
 #include <regex>
 
@@ -28,6 +32,69 @@ std::string stripIndex(std::string n) {
     return n;
 }
 
+// The varyings given locations by name, the same in both stages: glslang's own numbering is each stage's, so a
+// fragment shader that leaves out one of the vertex shader's outputs would read the others from the wrong places.
+// Each `out` of the vertex shader (and the matching `in` of the fragment shader) gets layout(location = n), declared
+// one a statement; a fragment input the vertex shader does not have gets one past them all.
+struct Varyings {
+    std::map<std::string, int> at;
+    int next = 0;
+};
+
+std::string placeVaryings(const std::string& src, const char* dir, Varyings& v, bool assign) {
+    static const std::regex declRe(R"(()()((?:(?:flat|smooth|noperspective|centroid)\s+)*)\b(in|out)\s+(\w+)\s+([^;(){}]+);)");
+    static const std::regex nameRe(R"(^\s*(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*$)");
+    std::string out;
+    auto it = std::sregex_iterator(src.begin(), src.end(), declRe);
+    size_t last = 0;
+    for (; it != std::sregex_iterator(); ++it) {
+        const std::smatch& m = *it;
+        if (m[4].str() != dir) continue;
+        {   // (a declaration of its own: at the start, or after a statement or a brace; not a function's parameter)
+            size_t b = size_t(m.position(0));
+            while (b > 0 && (src[b - 1] == ' ' || src[b - 1] == '\t' || src[b - 1] == '\r')) --b;
+            if (b > 0 && src[b - 1] != ';' && src[b - 1] != '{' && src[b - 1] != '}' && src[b - 1] != '\n') continue;
+        }
+        const std::string type = m[5].str();
+        if (type == "layout") continue;
+        // its names, each a word with an array size maybe
+        std::vector<std::pair<std::string, int>> names;
+        bool ok = true;
+        std::string list = m[6].str();
+        size_t from = 0;
+        while (ok && from <= list.size()) {
+            const size_t comma = list.find(',', from);
+            const std::string one = list.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+            std::smatch nm;
+            if (!std::regex_match(one, nm, nameRe)) ok = false;
+            else names.push_back({nm[1].str(), nm[2].matched ? std::max(1, std::atoi(nm[2].str().c_str())) : 1});
+            if (comma == std::string::npos) break;
+            from = comma + 1;
+        }
+        if (!ok || names.empty()) continue;
+        const int slots = type == "mat4" ? 4 : type == "mat3" ? 3 : type == "mat2" ? 2 : 1;
+        std::string decl;
+        for (const auto& [name, count] : names) {
+            auto f = v.at.find(name);
+            int loc;
+            if (f != v.at.end()) loc = f->second;
+            else {
+                loc = v.next;
+                v.next += slots * count;
+                if (assign) v.at[name] = loc;
+            }
+            decl += "layout(location = " + std::to_string(loc) + ") " + m[3].str() + dir + " " + type + " " + name;
+            if (count > 1) decl += "[" + std::to_string(count) + "]";
+            decl += ";";
+        }
+        const size_t start = size_t(m.position(0)) + m[1].length();
+        out += src.substr(last, start - last) + m[2].str() + decl;
+        last = size_t(m.position(0)) + size_t(m.length(0));
+    }
+    out += src.substr(last);
+    return out;
+}
+
 } // namespace
 
 bool compileShader(const std::string& vertexIn, const std::string& fragmentIn, CompiledShader& out, std::string& error) {
@@ -37,7 +104,10 @@ bool compileShader(const std::string& vertexIn, const std::string& fragmentIn, C
     std::string vertex = std::regex_replace(vertexIn, mainRe, "void an_vertexMain()", std::regex_constants::format_first_only);
     vertex += "\nvoid main() { an_vertexMain(); gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5; }\n";
     const std::string head = "#version 450\n#define AN_VULKAN 1\n#line 1\n";
-    const std::string vs = head + vertex, fs = head + fragmentIn;
+    Varyings vary;
+    vertex = placeVaryings(vertex, "out", vary, true);
+    const std::string fragment = placeVaryings(fragmentIn, "in", vary, false);
+    const std::string vs = head + vertex, fs = head + fragment;
 
     glslang::TShader v(EShLangVertex), f(EShLangFragment);
     glslang::TShader* shaders[2] = {&v, &f};
@@ -106,6 +176,9 @@ bool compileShader(const std::string& vertexIn, const std::string& fragmentIn, C
         m.offset = uint32_t(u.offset);
         m.count = std::max(1, u.size);
         m.stride = u.arrayStride > 0 ? uint32_t(u.arrayStride) : 0;
+        // (the loose uniforms' block is std140: an array's elements 16 bytes apart at least, whatever the reflection
+        // says of an array of scalars)
+        if (m.count > 1) m.stride = (std::max<uint32_t>(m.stride, 16) + 15) & ~15u;
         if (u.glDefineType == GL_FLOAT_MAT4) m.columns = m.rows = 4;
         if (u.glDefineType == GL_FLOAT_MAT3) m.columns = m.rows = 3;
         if (u.glDefineType == GL_FLOAT_MAT2) m.columns = m.rows = 2;

@@ -57,6 +57,9 @@ struct TextureDesc {
     Format format = Format::RGBA8;
     bool mipmaps = false;     // its mip levels made from level 0 whenever it is given pixels
     bool target = false;      // drawn into by a pass
+    // a multisampled target (2, 4, 8; as many as the GPU has, at most): drawn into by passes whose pipelines have
+    // as many, its colour resolved into another (Pass::resolve), never sampled or read back
+    int samples = 1;
 };
 
 enum class Topology : uint8_t { Triangles, Lines, Points };
@@ -92,6 +95,7 @@ struct PipelineDesc {
     // what it draws into (the screen: Format::RGBA8 and Format::Depth32F); a pass it is drawn in must match
     Format color = Format::RGBA8;   // None: depth only
     Format depth = Format::Depth32F;
+    int samples = 1;                // the pass's targets' (TextureDesc::samples, as the device made them)
 };
 
 // Handles: 0 is none. A handle of one device means nothing to another.
@@ -100,14 +104,18 @@ struct Texture { uint32_t id = 0; explicit operator bool() const { return id != 
 struct Pipeline { uint32_t id = 0; explicit operator bool() const { return id != 0; } };
 
 struct Pass {
-    Texture color;      // none: the screen (its own depth with it)
-    Texture depth;      // with color: none for none
+    Texture color;      // none, and no depth: the screen (its own depth with it)
+    Texture depth;      // none for none; alone (no colour): a depth pass (shadow maps)
     int layer = 0;      // a texture array's layer drawn into
     bool clearColor = true;
     float clear[4] = {0, 0, 0, 1};
     bool clearDepth = true;
     float clearDepthTo = 1;
     int viewport[4] = {0, 0, 0, 0};   // x, y (from the bottom), w, h; w 0: all of it
+    // a multisampled colour's average, written at the pass's end into this target (its size, one sample), or into
+    // the screen (resolveScreen)
+    Texture resolve;
+    bool resolveScreen = false;
 };
 
 class Device {
@@ -124,7 +132,13 @@ public:
     // pixels into a rectangle of a layer (x, y from the bottom); its mip levels made again if it has them
     virtual void updateTexture(Texture t, const void* pixels, int layer = 0, int x = 0, int y = 0, int w = -1, int h = -1) = 0;
     virtual void destroy(Texture t) = 0;
-    virtual TextureDesc describe(Texture t) const = 0;
+    virtual TextureDesc describe(Texture t) const = 0;   // (samples: as made, maybe fewer than asked)
+    virtual int maxSamples() const = 0;                    // a multisampled target's most (1: none)
+    virtual void screenSize(int& width, int& height) const = 0;   // the screen's, as of beginFrame (0: none)
+    // The window's surface is going (its toolkit destroys and makes it again, as Qt does when a widget is moved to
+    // another parent): what is shown on it given up, the surface forgotten (not destroyed: it is the window's). The
+    // next frame asks VulkanSetup::surface for the new one. (OpenGL: nothing.)
+    virtual void surfaceLost() {}
     virtual Pipeline createPipeline(const PipelineDesc& d, std::string& error) = 0;
     virtual void destroy(Pipeline p) = 0;
 
@@ -142,6 +156,9 @@ public:
     virtual void texture(const char* name, Texture t, const Sampler& s = {}) = 0;
     virtual void cull(Cull c) = 0;                          // instead of the pipeline's, till it is bound again
     virtual void depthBias(float constant, float slope) = 0;
+    // which winding is the front till the next bind (false: counter-clockwise, as pipelines start); a mirroring
+    // transform's triangles are wound the other way, and gl_FrontFacing follows this
+    virtual void frontFace(bool clockwise) = 0;
     virtual void scissor(int x, int y, int w, int h) = 0;   // w < 0: none
     virtual void draw(int first, int count) = 0;
     virtual void drawIndexed(int first, int count, int baseVertex = 0) = 0;
@@ -164,13 +181,32 @@ public:
 struct VulkanSetup {
     std::vector<std::string> instanceExtensions;
     std::function<uint64_t(void* instance)> surface;   // empty: no window
+    // the surface given back (after the swapchain, before the instance goes); empty: vkDestroySurfaceKHR (Qt's
+    // QVulkanInstance destroys the surfaces it made itself)
+    std::function<void(void* instance, uint64_t surface)> destroySurface;
     std::function<void(int& w, int& h)> size;
     bool vsync = true;
     bool validation = false;   // Khronos' validation layer, when it is installed
     bool software = false;     // the CPU's (llvmpipe) before a GPU's
+    // A device another made and keeps (a host's own renderer: Spatia's): used as it is, never destroyed. It must be
+    // Vulkan 1.3 with dynamic rendering, synchronization2 and VK_KHR_push_descriptor; wideLines and anisotropy: whether
+    // it has those on. No window (surface is not asked); the host's work and ours go to the same queue, ours first
+    // (each frame submitted at endFrame), the host's barrier before it reads what we drew. Handles as void*.
+    struct Shared {
+        void *instance = nullptr, *physicalDevice = nullptr, *device = nullptr, *queue = nullptr;
+        uint32_t queueFamily = 0;
+        bool wideLines = false, anisotropy = false;
+    };
+    Shared shared;   // (device null: a device of our own)
 };
 bool vulkanBuilt();   // this build has Vulkan
 std::unique_ptr<Device> createVulkan(const VulkanSetup& s, std::string& error);
+// What a Vulkan texture of a device is, for a host sharing the device (VulkanSetup::shared) to read it: its VkImage and
+// VkImageView (of all of it), as integers; the layout it is kept in (VK_IMAGE_LAYOUT_GENERAL for targets). false: not
+// a Vulkan device's, or no such texture.
+bool vulkanImage(Device& device, Texture t, uint64_t& image, uint64_t& view, int& layout);
+// A Vulkan device's own handles, as another device would share them (VulkanSetup::shared). false: not Vulkan.
+bool vulkanHandles(Device& device, VulkanSetup::Shared& out);
 
 // OpenGL 3.3 core, its context the program's and current on the drawing thread: its functions found by getProc, the
 // screen being the framebuffer `screen` gives (Qt's widget has its own), its size; the program swaps.

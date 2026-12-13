@@ -27,8 +27,30 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
   dynamic rendering, push descriptors) and on OpenGL 3.3 where there is no Vulkan (Windows builds, old GPUs). Shaders
   are OpenGL's GLSL, compiled for Vulkan by glslang. Its test draws on both and reads the pictures back.
 
-One renderer for both, on the GPU layer, is being built: the scene (meshes, materials, paint, shadows, sky), then
-Forma's viewport and Spatia's world drawn by it.
+- **The scene renderer** (`render/SceneRenderer.h`), on the GPU layer: a model drawn as Forma draws it (its meshes,
+  materials, Texture Brush paint, surfaces, sun shadows, ambient occlusion, sky, lights, antialiasing), from a
+  `Camera` (`render/Camera.h`: Forma's orbiting camera, or matrices set from outside). Forma's viewport, Game Mode and
+  pictures draw with it, on Vulkan or on OpenGL. Spatia draws a Forma level with it too, on Spatia's own Vulkan device
+  (`VulkanSetup::shared`): into a picture and its depth that Spatia's frame then takes (`vulkanImage`), so a level
+  looks in Spatia as it does in Forma.
+
+  For a world walked in (Spatia, Forma's Game Mode; never while modelling), `setDetailReach` leaves far detail out:
+  a `func_detail` (the trees and rocks the Surface Painter plants) is drawn within 55 m a metre of its size, a
+  surface's grass cards within 70 m and its strewn things within 35 m (Spatia's distances). Each thins out over the last 30% of its reach, dithered so
+  nothing pops. Its components are culled against the view, and its pictures have mipmaps.
+
+  The sun's shadow maps are drawn only when what casts into them changes (a mesh, a material, where a component
+  is, the sun): the whole model's once for a world that stands still, the soft one near the eye every few metres
+  walked. Each draws only what falls within its square. A world walked in shows faces' fronts only (their backs are
+  for modelling; grass cards and cut-out leaves, one plane seen from both sides, excepted), foliage is matte, and cut-out
+  pictures keep their colour in their mipmaps (`bleedTransparent`). `setShadowMapSize` sets their sides (Spatia: by its Video
+  settings).
+
+`func_detail` and `func_water` are still: Game Mode never takes them apart into moving parts (`EntityProps::moves`).
+Detail collides if its component does, and water never does, so it is swum in.
+
+Shaders' varyings are given their locations by name (`GpuShader.cpp`), so a vertex shader may write what a fragment
+shader doesn't read.
 
 Animus fetches glslang (Khronos, BSD-style licences) and AMD's VulkanMemoryAllocator (MIT licence) when it builds with
 Vulkan.

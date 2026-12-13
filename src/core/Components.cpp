@@ -98,7 +98,7 @@ std::vector<PlacedInstance> placedInstances(const ModelState& st) {
         const Instance& I = st.instances[i];
         if (!I.alive || I.hidden || I.def < 0 || I.def >= (Id)st.defs.size() || depth > 32) return;
         const Mat4 xf = outer * I.xf * bakeOf(st, I.def).inverted();
-        solid = solid && I.collides;
+        solid = solid && I.collides && !I.entity.water();   // (water: swum in, not walked into)
         out.push_back({i, I.def, xf, active, root, solid});
         auto it = kids.find(I.def);
         if (it == kids.end()) return;
@@ -180,7 +180,7 @@ int instanceCount(const ModelState& st, Id def) {
 }
 
 void appendMesh(Mesh& dst, const Mesh& src, const Mat4& xf, const std::set<Id>* faces, const std::set<Id>* edges,
-                bool weld, Selection* created) {
+                bool weld, Selection* created, std::map<Id, Id>* vertexMap) {
     std::set<Id> fs, es;
     if (!faces && !edges) {
         for (Id f = 0; f < (Id)src.faces.size(); ++f)
@@ -250,6 +250,7 @@ void appendMesh(Mesh& dst, const Mesh& src, const Mat4& xf, const std::set<Id>* 
             }
         if (created) created->faces.insert(nf);
     }
+    if (vertexMap) vertexMap->insert(vm.begin(), vm.end());
     dst.touch();
     dst.markGeometryMoved();
 }

@@ -51,9 +51,11 @@ int instanceCount(const ModelState& st, Id def);
 
 // Copies faces/edges of src (every alive one when both sets are null; faces
 // bring their edges) into dst, transformed by xf. weld merges the new vertices
-// with coincident existing ones. New entity ids are added to `created`.
+// with coincident existing ones. New entity ids are added to `created`; vertexMap gets each copied vertex's new
+// id, by its id in src.
 void appendMesh(Mesh& dst, const Mesh& src, const Mat4& xf, const std::set<Id>* faces = nullptr,
-                const std::set<Id>* edges = nullptr, bool weld = false, Selection* created = nullptr);
+                const std::set<Id>* edges = nullptr, bool weld = false, Selection* created = nullptr,
+                std::map<Id, Id>* vertexMap = nullptr);
 
 std::string uniqueComponentName(const ModelState& st, const std::string& base);
 std::string newComponentUid();

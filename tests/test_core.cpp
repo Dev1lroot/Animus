@@ -3497,7 +3497,12 @@ int main() {
         poseEntity(st, e, 0, 1, 1.0);
         const AnimPart* panel = nullptr;
         const AnimPart* frame = nullptr;
-        for (const AnimPart& p : e.parts) (st.defs[p.def].mesh.vertices[4].alive ? panel : frame) = &p;
+        for (const AnimPart& p : e.parts) {   // (the panel: the piece beyond x = 5; each piece its own mesh)
+            bool beyond = false;
+            for (const Vertex& v : st.defs[p.def].mesh.vertices) beyond = beyond || (v.alive && v.p.x >= 5);
+            (beyond ? panel : frame) = &p;
+        }
+        CHECK(st.defs[e.parts[0].def].mesh.vertices.size() < def.mesh.vertices.size());   // (only its own vertices)
         CHECK(panel && frame);
         if (panel && frame) {
             CHECK(st.instances[frame->instance].xf.isIdentity() == false); // the instance's place
@@ -6046,6 +6051,38 @@ int main() {
     });
 
 
+    test("still classes: func_detail and func_water stay where they are; detail collides, water does not", [&] {
+        ModelState st;
+        auto add = [&](const char* cls, Vec3 at, bool collides) {
+            ComponentDef d;
+            d.name = cls;
+            solidBox(d.mesh, Vec3(0, 0, 0), Vec3(1, 1, 1));
+            st.defs.push_back(std::move(d));
+            Instance in;
+            in.def = (Id)st.defs.size() - 1;
+            in.xf = Mat4::translation(at);
+            in.collides = collides;
+            in.entity.classname = cls;
+            st.instances.push_back(in);
+        };
+        add("func_detail", Vec3(0, 0, 0), true);
+        add("func_water", Vec3(5, 0, 0), true);
+        add("func_door", Vec3(10, 0, 0), true);
+        CHECK(st.instances[0].entity.still() && !st.instances[0].entity.moves() && st.instances[0].entity.isLive());
+        CHECK(st.instances[1].entity.still() && st.instances[1].entity.water() && !st.instances[1].entity.moves());
+        CHECK(st.instances[2].entity.moves());
+        const auto ents = prepareEntities(st);
+        CHECK(ents.size() == 1 && ents[0].props.classname == "func_door");   // (only the door moves)
+        CHECK(st.instances[0].alive && st.instances[1].alive);               // (detail and water as they were)
+        CollisionWorld w;
+        w.buildFromModel(st);
+        bool detail = false, water = false;
+        for (const auto& t : w.triangles()) {
+            const double x = (t.a.x + t.b.x + t.c.x) / 3;
+            detail = detail || x < 2, water = water || (x > 4 && x < 7);
+        }
+        CHECK(detail && !water);   // (a rock is walked into; a pond is swum in)
+    });
     test("timeline: a turn by hand is replayed exactly, about its point, past half a turn and twice round", [&] {
         ModelState st;
         st.defs.push_back(ComponentDef{});
