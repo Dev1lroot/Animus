@@ -242,6 +242,7 @@ void appendMesh(Mesh& dst, const Mesh& src, const Mat4& xf, const std::set<Id>* 
         N.front = F.front;
         N.back = F.back;
         N.hidden = F.hidden;
+        N.mask = identity ? F.mask : movedMask(F.mask, xf);
         if (!identity)
             for (FaceSide* s : {&N.front, &N.back}) {
                 if (s->axis.length2() > 0.5) s->axis = xf.transformDir(s->axis).normalized();

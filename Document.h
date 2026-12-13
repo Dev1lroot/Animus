@@ -156,6 +156,8 @@ struct ModelState {
     std::string extra;
     // The loose top-level geometry is locked (Hierarchy): seen, but selection passes it by.
     bool geometryLocked = false;
+    // Texels a metre of Texture Brush paint on a face painted for the first time (PaintMask.h; Model Info).
+    double maskDensity = kMaskDensity;
     // Its baked shadows (Bake.h), if baked: kept as baked (not undone), saved while they still fit the geometry
     std::shared_ptr<const BakeData> bake;
     // Instance open for editing (kNone = top level). While open, its

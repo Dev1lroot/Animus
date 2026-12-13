@@ -63,7 +63,7 @@ public:
     // Applies the brush centred at the surface point `center` for dt seconds.
     void apply(Mesh& m, const Vec3& center, double dt);
     // Splits edges stretched by the last application.
-    void finish(Mesh& m, const Vec3& center) { refine(m, center); }
+    void finish(Mesh& m, const Vec3& center);
 
     const Vec3& direction() const { return dir_; }
     // Material the Paint mode lays down (kNone erases painted textures).
@@ -72,6 +72,10 @@ public:
     void setOverlay(std::vector<char> overlay) { overlay_ = std::move(overlay); }
     // Surface mode: the density (0..1, 0 erases) and size painted.
     void setSurfacePaint(double density, double scale) { surfDensity_ = density, surfScale_ = scale; }
+    // Paint mode: paints a colour instead of the material (over everything painted), and how many texels a metre
+    // a face's paint has when it is first painted (PaintMask.h).
+    void setPaintColour(bool on, float r = 1, float g = 1, float b = 1) { paintColour_ = on, colour_[0] = r, colour_[1] = g, colour_[2] = b; }
+    void setMaskDensity(double d) { maskDensity_ = std::clamp(d, 4.0, 1024.0); }
     // Water mode: how deep its floor is under where the stroke started.
     void setWaterDepth(double d) { waterDepth_ = d; }
     // Changes radius/force/hardness for the rest of the stroke.
@@ -81,10 +85,21 @@ public:
     const Vec3& origin() const { return origin_; }
 
 private:
+    // Each step works only near the brush: what it needs of the whole mesh (which faces meet at an edge, which
+    // vertices n-gons use) is gathered once a stroke and kept up to date by the step itself, and what it changes is
+    // told to the mesh as a local change (Mesh::endLocalChange), so the view rebuilds only that.
+    void sync(const Mesh& m);   // gathers it again if the mesh was changed by something else
+    void startStep(Mesh& m);
+    void endStep(Mesh& m);
+    void grow(const Vec3& p);
+    void growFace(const Mesh& m, Id f);
+    void countFace(const Mesh& m, Id f, int d);
+    // 0: no face uses the vertex, 1: only triangles do (it may move), 2: an n-gon does (it stays put).
+    int movable(Id v) const { return v >= (Id)faceUse_.size() || !faceUse_[v] ? 0 : ngonUse_[v] ? 2 : 1; }
     void refine(Mesh& m, const Vec3& c, Id forceFace = kNone);
     void buildAdjacency(const Mesh& m);
     void shareTextureAxis(Mesh& m, Id start);
-    void paint(Mesh& m, const Vec3& c, double dt, const std::vector<char>& paintable);
+    void paint(Mesh& m, const Vec3& c, double dt);
     void refineEdge(Mesh& m, Id e, int depth);
     void bisect(Mesh& m, Id e);
     Id longestEdge(const Mesh& m, Id f) const;
@@ -94,10 +109,19 @@ private:
     TerrainBrush brush_;
     Vec3 dir_ = Vec3(0, 0, 1), origin_;
     std::vector<std::vector<Id>> edgeFaces_;
+    std::vector<int> faceUse_, ngonUse_;   // by vertex: how many faces, how many n-gons use it
+    std::vector<Id> ngons_;                // the n-gon faces (not yet made triangles)
+    uint64_t syncedRevision_ = 0;          // the mesh as this stroke last left it
+    Vec3 dmn_, dmx_;                       // this step's change
+    bool changed_ = false, topology_ = false;
     int splitBudget_ = 0;
     Id paintMat_ = kNone;
     std::vector<char> overlay_;
     double surfDensity_ = 1, surfScale_ = 1, waterDepth_ = 1.2;
+    bool paintColour_ = false;
+    float colour_[3] = {1, 1, 1};
+    double maskDensity_ = kMaskDensity;
+    MaskOwned owned_;
 };
 
 } // namespace forma

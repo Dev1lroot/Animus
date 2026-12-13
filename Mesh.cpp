@@ -18,6 +18,13 @@ uint64_t nextMeshRevision() {
     return ++counter;
 }
 
+void Mesh::endLocalChange(const Vec3& mn, const Vec3& mx, bool topology) {
+    if (topology) adjDirty_ = true;
+    revision = nextMeshRevision();
+    if (localChanges_.size() >= 64) localChanges_.erase(localChanges_.begin(), localChanges_.begin() + 32);
+    localChanges_.push_back({localFrom_, revision, mn, mx});
+}
+
 namespace {
 
 constexpr double kCell = 0.01; // spatial hash cell size (meters)
@@ -338,6 +345,7 @@ FaceSnapshot Mesh::snapshot(Id f) const {
     s.front = F.front;
     s.back = F.back;
     s.hidden = F.hidden;
+    s.mask = F.mask;
     s.area = faceArea(f);
     return s;
 }
@@ -938,6 +946,7 @@ void Mesh::rebuildPlane(const Plane& P, const std::set<Id>& newEdges, std::vecto
             faces[nf].front = parent->front;
             faces[nf].back = parent->back;
             faces[nf].hidden = parent->hidden;
+            faces[nf].mask = parent->mask;
         }
     }
 }
@@ -1357,6 +1366,7 @@ std::vector<Id> Mesh::pushPullFaces(const std::set<Id>& fs, double dist, bool ke
         Vec3 inside;
         FaceSide front, back;
         bool hidden;
+        std::shared_ptr<const FaceMask> mask;
     };
     struct Group {
         Vec3 normal;
@@ -1371,7 +1381,7 @@ std::vector<Id> Mesh::pushPullFaces(const std::set<Id>& fs, double dist, bool ke
         std::set<Id> mem(members.begin(), members.end());
         std::set<Id> seen;
         for (Id g : members) {
-            G.parts.push_back({faceInteriorPoint(g), faces[g].front, faces[g].back, faces[g].hidden});
+            G.parts.push_back({faceInteriorPoint(g), faces[g].front, faces[g].back, faces[g].hidden, faces[g].mask});
             for (Id e : faceEdges(g)) {
                 if (seen.count(e)) continue;
                 int n = 0, alive = 0;
@@ -1431,6 +1441,7 @@ std::vector<Id> Mesh::pushPullFaces(const std::set<Id>& fs, double dist, bool ke
             faces[g].front = fr;
             faces[g].back = bk;
             faces[g].hidden = P.hidden;
+            faces[g].mask = movedMask(P.mask, off);
             result.push_back(g);
         }
     }
@@ -1552,8 +1563,10 @@ Id Mesh::pushPull(Id f, double dist, bool keepOriginal) {
         if (flipMoved) std::swap(fr, bk);
         faces[moved].front = fr;
         faces[moved].back = bk;
+        faces[moved].mask = movedMask(F.mask, off);   // (the paint goes with the face pushed; the cap left is bare)
     }
     if (isFree) {
+        faces[f].mask = nullptr;
         if (dist > 0) reverseFace(f); // cap faces away from the extrusion
     } else {
         eraseFace(f);
@@ -1694,6 +1707,7 @@ void Mesh::transformVertices(const std::set<Id>& verts, const Mat4& m, bool weld
                 if (s->axis.length2() > 0.5) s->axis = m.transformDir(s->axis).normalized();
                 if (s->tex.valid) s->tex.transform(m);
             }
+            F.mask = movedMask(F.mask, m);
             if (mirror) {
                 std::reverse(F.outer.begin(), F.outer.end());
                 for (auto& h : F.holes) std::reverse(h.begin(), h.end());
@@ -1758,6 +1772,7 @@ void Mesh::duplicate(const std::set<Id>& faceIds, const std::set<Id>& edgeIds, s
         faces[nf].front = src.front;
         faces[nf].back = src.back;
         faces[nf].hidden = false;
+        faces[nf].mask = src.mask;
         newFaces.insert(nf);
     }
 }

@@ -207,9 +207,76 @@ bool TerrainStroke::begin(Mesh& m, const Vec3& hit, Id face, const Vec3& toViewe
     }
     if (mode_ == TerrainMode::Water) dir_ = terrainVertical(dir_);   // (a pond is dug straight down)
     origin_ = hit;
+    syncedRevision_ = 0;
+    startStep(m);
     refine(m, hit, face);
+    endStep(m);
     shareTextureAxis(m, face);
+    syncedRevision_ = m.revision;
     return true;
+}
+
+void TerrainStroke::sync(const Mesh& m) {
+    if (syncedRevision_ == m.revision && edgeFaces_.size() == m.edges.size() && faceUse_.size() == m.vertices.size()) return;
+    buildAdjacency(m);
+    faceUse_.assign(m.vertices.size(), 0);
+    ngonUse_.assign(m.vertices.size(), 0);
+    ngons_.clear();
+    for (Id f = 0; f < (Id)m.faces.size(); ++f) {
+        if (!m.faces[f].alive) continue;
+        countFace(m, f, 1);
+        if (!isTri(m, f)) ngons_.push_back(f);
+    }
+}
+
+void TerrainStroke::startStep(Mesh& m) {
+    sync(m);
+    m.beginLocalChange();
+    changed_ = topology_ = false;
+    dmn_ = Vec3(1e300, 1e300, 1e300);
+    dmx_ = -dmn_;
+}
+
+void TerrainStroke::endStep(Mesh& m) {
+    if (changed_) m.endLocalChange(dmn_, dmx_, topology_);
+    syncedRevision_ = m.revision;
+}
+
+void TerrainStroke::grow(const Vec3& p) {
+    dmn_ = Vec3(std::min(dmn_.x, p.x), std::min(dmn_.y, p.y), std::min(dmn_.z, p.z));
+    dmx_ = Vec3(std::max(dmx_.x, p.x), std::max(dmx_.y, p.y), std::max(dmx_.z, p.z));
+    changed_ = true;
+}
+
+void TerrainStroke::growFace(const Mesh& m, Id f) {
+    const Face& F = m.faces[f];
+    for (Id v : F.outer) grow(m.pos(v));
+    for (const auto& h : F.holes)
+        for (Id v : h) grow(m.pos(v));
+}
+
+void TerrainStroke::countFace(const Mesh& m, Id f, int d) {
+    const Face& F = m.faces[f];
+    if (!F.alive) return;
+    if (faceUse_.size() < m.vertices.size()) {
+        faceUse_.resize(m.vertices.size(), 0);
+        ngonUse_.resize(m.vertices.size(), 0);
+    }
+    const bool tri = F.outer.size() == 3 && F.holes.empty();
+    auto add = [&](const std::vector<Id>& L) {
+        for (Id v : L) {
+            faceUse_[v] += d;
+            if (!tri) ngonUse_[v] += d;
+        }
+    };
+    add(F.outer);
+    for (const auto& h : F.holes) add(h);
+}
+
+void TerrainStroke::finish(Mesh& m, const Vec3& center) {
+    startStep(m);
+    refine(m, center);
+    endStep(m);
 }
 
 // Вычисляет целевую длину ребра на основе кривизны (разницы нормалей соседей) и базового шага
@@ -253,12 +320,13 @@ void TerrainStroke::shareTextureAxis(Mesh& m, Id start) {
     std::vector<char> seen(m.faces.size(), 0);
     std::vector<Id> stack = {start};
     seen[start] = 1;
+    bool changed = false;
     while (!stack.empty()) {
         const Id f = stack.back();
         stack.pop_back();
         Face& F = m.faces[f];
-        if (F.front.axis.length2() < 0.5) F.front.axis = axis;
-        if (F.back.axis.length2() < 0.5) F.back.axis = -axis;
+        if (F.front.axis.length2() < 0.5) F.front.axis = axis, changed = true;
+        if (F.back.axis.length2() < 0.5) F.back.axis = -axis, changed = true;
         for (size_t i = 0; i < 3; ++i) {
             const Id e = m.findEdge(F.outer[i], F.outer[(i + 1) % 3]);
             if (e == kNone) continue;
@@ -272,7 +340,7 @@ void TerrainStroke::shareTextureAxis(Mesh& m, Id start) {
             }
         }
     }
-    m.touch();
+    if (changed) m.touch();   // (the whole connected ground may have changed: no local change)
 }
 
 bool TerrainStroke::isTri(const Mesh& m, Id f) const {
@@ -311,6 +379,11 @@ Id TerrainStroke::longestEdge(const Mesh& m, Id f) const {
 void TerrainStroke::bisect(Mesh& m, Id e) {
     const Id a = m.edges[e].v[0], b = m.edges[e].v[1];
     const std::vector<Id> faces = edgeFaces_[e];
+    for (Id f : faces) {
+        countFace(m, f, -1);
+        growFace(m, f);
+    }
+    topology_ = true;
     const Id v = m.addVertexRaw((m.pos(a) + m.pos(b)) * 0.5);
     // Painted textures blend linearly along the edge, like the GPU shows them.
     for (Id end : {a, b})
@@ -329,10 +402,16 @@ void TerrainStroke::bisect(Mesh& m, Id e) {
 
     for (Id f : faces) {
         Face& F = m.faces[f];
-        if (F.outer.size() != 4 || !F.holes.empty()) continue; // n-gon neighbour: v just joins its loop
+        if (F.outer.size() != 4 || !F.holes.empty()) { // n-gon neighbour: v just joins its loop
+            countFace(m, f, 1);
+            continue;
+        }
         const auto q = F.outer;
         const int i = int(std::find(q.begin(), q.end(), v) - q.begin());
-        if (i >= 4) continue;
+        if (i >= 4) {
+            countFace(m, f, 1);
+            continue;
+        }
         const Id next = q[(i + 1) % 4], opp = q[(i + 2) % 4], prev = q[(i + 3) % 4];
         Face G = F;
         F.outer = {prev, v, opp};
@@ -351,6 +430,8 @@ void TerrainStroke::bisect(Mesh& m, Id e) {
             for (Id& x : edgeFaces_[moved])
                 if (x == f) x = g;
         }
+        countFace(m, f, 1);
+        countFace(m, g, 1);
     }
 }
 
@@ -375,8 +456,10 @@ void TerrainStroke::refineEdge(Mesh& m, Id e, int depth) {
 }
 
 void TerrainStroke::refine(Mesh& m, const Vec3& c, Id forceFace) {
-    const double R = brush_.radius; 
-    
+    // The Texture Brush paints pictures over the faces (PaintMask.h): it never makes them finer.
+    if (mode_ == TerrainMode::Paint) return;
+    const double R = brush_.radius;
+
     // Базовые параметры детализации (можно вынести в настройки кисти или константы)
     const double baseDetail = brush_.detail(); // например, желаемый размер в метрах (например, 1.0 метр)
     // Finest detail on curved parts: ~1 cm, but never finer than a density
@@ -385,140 +468,215 @@ void TerrainStroke::refine(Mesh& m, const Vec3& c, Id forceFace) {
     const double maxDetail = baseDetail * 4.0; // Максимальное разрежение на ровных участках
 
     // Конвертируем n-гоны под кистью
-    const Id nf = (Id)m.faces.size();
-    for (Id f = 0; f < nf; ++f) {
-        if (!m.faces[f].alive || isTri(m, f)) continue;
+    for (size_t i = 0; i < ngons_.size();) {
+        const Id f = ngons_[i];
+        if (!m.faces[f].alive || isTri(m, f)) {
+            ngons_[i] = ngons_.back();
+            ngons_.pop_back();
+            continue;
+        }
+        ++i;
         if (f != forceFace) {
             if (mode_ != TerrainMode::Paint && mode_ != TerrainMode::Surface && std::fabs(m.faces[f].normal.dot(dir_)) < kFacingCos) continue;
+            // (its box first: most n-gons are far away)
+            Vec3 mn(1e300, 1e300, 1e300), mx = -mn;
+            for (Id v : m.faces[f].outer) {
+                const Vec3& p = m.pos(v);
+                mn = Vec3(std::min(mn.x, p.x), std::min(mn.y, p.y), std::min(mn.z, p.z));
+                mx = Vec3(std::max(mx.x, p.x), std::max(mx.y, p.y), std::max(mx.z, p.z));
+            }
+            const Vec3 q(std::clamp(c.x, mn.x, mx.x), std::clamp(c.y, mn.y, mx.y), std::clamp(c.z, mn.z, mx.z));
+            if ((q - c).length() >= R) continue;
             if (faceDistance(m, f, c) >= R) continue;
         }
-        triangulateFace(m, f);
+        // the face's edges lose it, the triangles' edges gain them
+        const Face before = m.faces[f];
+        auto unlink = [&](const std::vector<Id>& L) {
+            for (size_t k = 0; k < L.size(); ++k) {
+                const Id e = m.findEdge(L[k], L[(k + 1) % L.size()]);
+                if (e != kNone && e < (Id)edgeFaces_.size()) std::erase(edgeFaces_[e], f);
+            }
+        };
+        countFace(m, f, -1);
+        growFace(m, f);
+        const std::vector<Id> tris = triangulateFace(m, f);
+        if (tris.size() == 1 && m.faces[f].outer == before.outer && m.faces[f].holes == before.holes) {
+            countFace(m, f, 1);   // (it could not be made triangles)
+            continue;
+        }
+        unlink(before.outer);
+        for (const auto& h : before.holes) unlink(h);
+        edgeFaces_.resize(m.edges.size());
+        for (Id g : tris) {
+            countFace(m, g, 1);
+            const auto& L = m.faces[g].outer;
+            for (size_t k = 0; k < L.size(); ++k) {
+                const Id e = m.findEdge(L[k], L[(k + 1) % L.size()]);
+                if (e != kNone && std::find(edgeFaces_[e].begin(), edgeFaces_[e].end(), g) == edgeFaces_[e].end()) edgeFaces_[e].push_back(g);
+            }
+        }
+        topology_ = true;
     }
 
-    buildAdjacency(m);
     splitBudget_ = kMaxSplitsPerStep;
 
-    // Итеративное адаптивное измельчение сетки
+    // Итеративное адаптивное измельчение сетки. Only edges near the brush can be split: they are found once, and
+    // each later pass looks at those and at the edges the splits made.
+    const double reach = R + maxDetail;
+    std::vector<Id> near;
+    Id scanned = 0;
     for (int pass = 0; pass < 64 && splitBudget_ > 0; ++pass) {
+        std::vector<Id> look;
+        look.swap(near);
+        for (Id e = scanned; e < (Id)m.edges.size(); ++e) look.push_back(e);
+        scanned = (Id)m.edges.size();
         std::vector<std::pair<double, Id>> todo;
-        for (Id e = 0; e < (Id)m.edges.size(); ++e) {
+        for (Id e : look) {
             const Edge& E = m.edges[e];
             if (!E.alive) continue;
             const Vec3 &a = m.pos(E.v[0]), &b = m.pos(E.v[1]);
+            // (its box against the brush first: cheap, and most edges are far)
+            const Vec3 q(std::clamp(c.x, std::min(a.x, b.x), std::max(a.x, b.x)), std::clamp(c.y, std::min(a.y, b.y), std::max(a.y, b.y)),
+                         std::clamp(c.z, std::min(a.z, b.z), std::max(a.z, b.z)));
+            if ((q - c).length2() >= reach * reach) continue;
+            near.push_back(e);
             const double len = (b - a).length();
-            
+            if (len <= minDetail) continue;
+
             // Вычисляем динамический целевой размер для этого конкретного ребра
             double targetLen = targetEdgeLength(m, e, edgeFaces_, baseDetail, minDetail, maxDetail);
 
             // Если текущая длина ребра больше целевой — добавляем в очередь на сплит
             if (len <= targetLen) continue;
             if (distancePointSegment(a, b, c) >= R + targetLen) continue;
-            
+
             bool tri = false;
             for (Id f : edgeFaces_[e]) tri = tri || isTri(m, f);
             if (tri) todo.push_back({len, e});
         }
         if (todo.empty()) break;
-        
+
         // Сортируем по длине, чтобы в первую очередь дробить самые длинные ребра
         std::sort(todo.begin(), todo.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         for (const auto& [len, e] : todo) {
             if (splitBudget_ <= 0) break;
             if (!m.edges[e].alive) continue;
-            
+
             double targetLen = targetEdgeLength(m, e, edgeFaces_, baseDetail, minDetail, maxDetail);
             if (m.edgeLength(e) <= targetLen) continue;
-            
+
             refineEdge(m, e, 0);
         }
     }
-    m.touch();
 }
 
 void TerrainStroke::apply(Mesh& m, const Vec3& c, double dt) {
+    startStep(m);
     refine(m, c);
     const double R = brush_.radius;
     const double rate = brush_.force * dt;
     const bool painting = mode_ == TerrainMode::Paint || mode_ == TerrainMode::Surface;
-    if (rate <= 0 && !painting) return;
 
     // Only vertices surrounded by triangles move: anything shared with an
     // n-gon face stays put so that face stays planar.
-    std::vector<char> movable(m.vertices.size(), 0);
-    for (const Face& F : m.faces) {
-        if (!F.alive) continue;
-        const bool tri = F.outer.size() == 3 && F.holes.empty();
-        auto mark = [&](const std::vector<Id>& L) {
-            for (Id v : L)
-                if (!tri) movable[v] = 2;
-                else if (movable[v] == 0) movable[v] = 1;
-        };
-        mark(F.outer);
-        for (const auto& h : F.holes) mark(h);
-    }
-
     if (painting) {
-        paint(m, c, dt, movable);
-        return;
-    }
-
-    std::vector<char> moved(m.vertices.size(), 0);
-    bool any = false;
-    for (Id v = 0; v < (Id)m.vertices.size(); ++v) {
-        if (movable[v] != 1 || !m.vertices[v].alive) continue;
-        Vec3& p = m.vertices[v].p;
-        const Vec3 rel = p - c;
-        const double h = rel.dot(dir_);
-        if (std::fabs(h) > kAxialRadii * R) continue;
-        const double w = terrainFalloff((rel - dir_ * h).length(), R, brush_.hardness);
-        if (w <= 0) continue;
-        const double step = rate * w;
-        switch (mode_) {
-        case TerrainMode::Raise: p += dir_ * step; break;
-        case TerrainMode::Lower: p -= dir_ * step; break;
-        case TerrainMode::Water: {   // (down to a flat floor, never below it)
-            const double off = (p - origin_).dot(dir_) + waterDepth_;
-            if (off <= 1e-9) continue;
-            p -= dir_ * std::min(off, step * 2);
-            break;
+        paint(m, c, dt);
+    } else if (rate > 0) {
+        std::vector<char> moved(m.vertices.size(), 0);
+        bool any = false;
+        for (Id v = 0; v < (Id)m.vertices.size(); ++v) {
+            if (movable(v) != 1 || !m.vertices[v].alive) continue;
+            Vec3& p = m.vertices[v].p;
+            const Vec3 rel = p - c;
+            const double h = rel.dot(dir_);
+            if (std::fabs(h) > kAxialRadii * R) continue;
+            const double w = terrainFalloff((rel - dir_ * h).length(), R, brush_.hardness);
+            if (w <= 0) continue;
+            const double step = rate * w;
+            const Vec3 was = p;
+            switch (mode_) {
+            case TerrainMode::Raise: p += dir_ * step; break;
+            case TerrainMode::Lower: p -= dir_ * step; break;
+            case TerrainMode::Water: {   // (down to a flat floor, never below it)
+                const double off = (p - origin_).dot(dir_) + waterDepth_;
+                if (off <= 1e-9) continue;
+                p -= dir_ * std::min(off, step * 2);
+                break;
+            }
+            case TerrainMode::Flatten: {
+                const double off = (p - origin_).dot(dir_);
+                if (std::fabs(off) < 1e-9) continue;
+                p -= dir_ * std::clamp(off, -step, step);
+                break;
+            }
+            case TerrainMode::Paint:
+            case TerrainMode::Surface: break; // handled by paint()
+            }
+            grow(was);
+            moved[v] = 1;
+            any = true;
         }
-        case TerrainMode::Flatten: {
-            const double off = (p - origin_).dot(dir_);
-            if (std::fabs(off) < 1e-9) continue;
-            p -= dir_ * std::clamp(off, -step, step);
-            break;
+        if (any) {
+            // (the faces around a moved vertex: their normals, and so the smooth normals of all their corners)
+            for (Id f = 0; f < (Id)m.faces.size(); ++f) {
+                const Face& F = m.faces[f];
+                if (!F.alive) continue;
+                for (Id v : F.outer)
+                    if (moved[v]) {
+                        m.recomputeNormal(f);
+                        growFace(m, f);
+                        break;
+                    }
+            }
+            m.markGeometryMoved();
         }
-        case TerrainMode::Paint:
-        case TerrainMode::Surface: break; // handled by paint()
-        }
-        moved[v] = 1;
-        any = true;
     }
-    if (!any) return;
-    for (Id f = 0; f < (Id)m.faces.size(); ++f) {
-        const Face& F = m.faces[f];
-        if (!F.alive) continue;
-        for (Id v : F.outer)
-            if (moved[v]) { m.recomputeNormal(f); break; }
-    }
-    m.markGeometryMoved();
-    m.touch();
+    endStep(m);
 }
 
-void TerrainStroke::paint(Mesh& m, const Vec3& c, double dt, const std::vector<char>& paintable) {
+void TerrainStroke::paint(Mesh& m, const Vec3& c, double dt) {
+    const double R = brush_.radius;
+    const double R2 = R * R;
+    if (mode_ == TerrainMode::Paint) {
+        // the faces the brush reaches (their boxes first: most are far)
+        MaskBrush mb;
+        mb.center = c;
+        mb.radius = R;
+        mb.hardness = brush_.hardness;
+        mb.amount = kPaintRate * dt;
+        mb.kind = paintColour_ ? MaskBrush::Colour : paintMat_ == kNone ? MaskBrush::Erase : MaskBrush::Material;
+        mb.material = paintMat_;
+        for (int i = 0; i < 3; ++i) mb.color[i] = colour_[i];
+        for (Id f = 0; f < (Id)m.faces.size(); ++f) {
+            const Face& F = m.faces[f];
+            if (!F.alive || F.hidden) continue;
+            Vec3 lo(1e300, 1e300, 1e300), hi = -lo;
+            for (Id v : F.outer) {
+                const Vec3& p = m.pos(v);
+                lo = Vec3(std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z));
+                hi = Vec3(std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z));
+            }
+            const Vec3 q(std::clamp(c.x, lo.x, hi.x), std::clamp(c.y, lo.y, hi.y), std::clamp(c.z, lo.z, hi.z));
+            if ((q - c).length2() >= R2) continue;
+            if (paintFaceMask(m, f, mb, maskDensity_, owned_, dmn_, dmx_)) changed_ = true;
+        }
+        if (mb.kind != MaskBrush::Erase) return;
+        // (erasing also wipes paint laid on the vertices before there were masks)
+    }
     // A sphere around the brush centre, so painting wraps over ridges and corners.
     // Vertices of n-gon faces are skipped: their paint would smear over the whole face.
-    const double R = brush_.radius;
-    bool any = false;
     for (Id v = 0; v < (Id)m.vertices.size(); ++v) {
-        if (paintable[v] != 1 || !m.vertices[v].alive) continue;
-        const double w = terrainFalloff((m.pos(v) - c).length(), R, brush_.hardness);
+        const Vec3& p = m.pos(v);
+        const Vec3 d = p - c;
+        if (std::fabs(d.x) >= R || std::fabs(d.y) >= R || std::fabs(d.z) >= R || d.length2() >= R2) continue;
+        if (movable(v) != 1 || !m.vertices[v].alive) continue;
+        const double w = terrainFalloff(d.length(), R, brush_.hardness);
         if (w <= 0) continue;
         if (mode_ == TerrainMode::Surface) paintSurfaceVertex(m.vertices[v], paintMat_, kPaintRate * dt * w, surfDensity_, surfScale_);
+        else if (m.vertices[v].paint.empty()) continue;
         else paintVertex(m.vertices[v], paintMat_, kPaintRate * dt * w, &overlay_);
-        any = true;
+        grow(p);
     }
-    if (any) m.touch();
 }
 
 } // namespace forma

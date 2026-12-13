@@ -8,6 +8,7 @@
 
 #include "Material.h"
 #include "Math.h"
+#include "PaintMask.h"
 
 #include <cstdint>
 #include <set>
@@ -86,6 +87,8 @@ struct Face {
     bool alive = true;
     bool hidden = false;
     FaceSide front, back;
+    // Texture Brush paint over it, as a picture (PaintMask.h); shared, so a change makes a new one. Null: none.
+    std::shared_ptr<const FaceMask> mask;
 };
 
 // A face's geometry captured independently of vertex ids (used to carry
@@ -96,6 +99,7 @@ struct FaceSnapshot {
     FaceSide front, back;
     bool hidden = false;
     double area = 0;
+    std::shared_ptr<const FaceMask> mask;
 };
 
 class Mesh {
@@ -241,6 +245,19 @@ public:
     void touch() { revision = nextMeshRevision(); adjDirty_ = true; }
     void markGeometryMoved() { revision = nextMeshRevision(); gridDirty_ = true; }
 
+    // A change that stays inside a box (a brush stroke's step): every revision it makes, from beginLocalChange()
+    // to endLocalChange(), is described by that box, so a renderer can rebuild only what lies in it. The box holds
+    // every vertex moved (where it was and where it is), painted or added, and every corner of a face changed.
+    struct LocalChange {
+        uint64_t from = 0, to = 0;   // the revision before and after
+        Vec3 mn, mx;
+    };
+    void beginLocalChange() { localFrom_ = revision; }
+    // topology: edges or faces were added or changed (the adjacency is built again when asked for).
+    void endLocalChange(const Vec3& mn, const Vec3& mx, bool topology);
+    // The latest local changes, oldest first (a few dozen are kept).
+    const std::vector<LocalChange>& localChanges() const { return localChanges_; }
+
     struct Region {
         std::vector<Id> outer;
         std::vector<std::vector<Id>> holes;
@@ -286,6 +303,8 @@ private:
     mutable std::unordered_map<CellKey, std::vector<Id>, CellHash> grid_;
     mutable bool gridDirty_ = true;
     Id nextCurve_ = 1;
+    uint64_t localFrom_ = 0;
+    std::vector<LocalChange> localChanges_;
 
     friend struct MeshSerializer;
 public:
