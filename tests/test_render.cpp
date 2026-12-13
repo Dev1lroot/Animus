@@ -331,6 +331,51 @@ static void runScene(Device& d) {
     mid = px(rgba, 96, 48, 48);
     CHECK(mid[1] > mid[0] + 30 && mid[1] > mid[2] + 30);
 
+    {   // light probes (setReflections): a mirror floor before the red box shows it, red; without them, the sky
+        doc.state.materials[0].shaderOn = false;
+        Material mirror;
+        mirror.color = Color::rgb8(255, 255, 255);
+        mirror.pbr = true;
+        mirror.maps[MapMetallic].strength = 1.0f;
+        mirror.maps[MapRoughness].strength = 0.0f;
+        doc.state.materials.push_back(mirror);
+        ++doc.materialsRevision;
+        const Vec3 fc[4] = {{-6, -6, 0.002}, {6, -6, 0.002}, {6, 6, 0.002}, {-6, 6, 0.002}};
+        Id fv[4];
+        for (int i = 0; i < 4; ++i) fv[i] = m.addVertexRaw(fc[i]);
+        std::vector<Id> loop(fv, fv + 4);
+        for (int i = 0; i < 4; ++i) m.addEdgeRaw(loop[i], loop[(i + 1) % 4]);
+        const Id f = m.addFaceRaw(loop, {}, Vec3(0, 0, 1));
+        CHECK(f != kNone);
+        if (f != kNone) m.faces[f].front.material = 1;
+        m.touch();
+        const Camera was = cam;
+        cam.eye = Vec3(0, -9, 1.2);
+        cam.target = Vec3(0, 0, 0.6);
+        double fx = 0, fy = 0;
+        cam.project(Vec3(0, -3, 0), fx, fy);   // (the floor there reflects the box's side)
+        const int x = std::clamp(int(fx), 0, 95), y = std::clamp(95 - int(fy), 0, 95);
+        int red[2][3] = {};
+        for (int on = 0; on < 2; ++on) {
+            r.setReflections(on ? 64 : 0);
+            CHECK(shot(rgba));
+            for (int i = 0; i < 300 && !r.probesSettled(); ++i) shot(rgba);
+            CHECK(r.probesSettled());
+            const uint8_t* q = px(rgba, 96, x, y);
+            for (int k = 0; k < 3; ++k) red[on][k] = q[k];
+        }
+        std::printf("mirror floor before the box: without probes %d %d %d, with %d %d %d\n", red[0][0], red[0][1], red[0][2],
+                    red[1][0], red[1][1], red[1][2]);
+        CHECK(red[0][2] >= red[0][0]);                                        // (the sky: bluish)
+        CHECK(red[1][0] > red[1][1] * 2 && red[1][0] > red[1][2] * 2 && red[1][0] > 60);   // (the box: red)
+        r.setReflections(0);
+        cam = was;
+        m.faces[f].alive = false;
+        m.touch();
+        doc.state.materials[0].shaderOn = true;   // (as Bake Materials below expects it)
+        ++doc.materialsRevision;
+    }
+
     // Bake Materials: one triangle over the whole page, its albedo green
     SceneRenderer::BakeBatch bb;
     bb.material = 0;

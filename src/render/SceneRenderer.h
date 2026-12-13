@@ -135,6 +135,22 @@ public:
     // 2400 m), a surface's grass cards within kShellReach and strewn things within kThingsReach (its layers, the
     // colour seen from afar, always); each thinning out over its reach's last 30%
     // (dithered: nothing pops), and left out beyond it, shadow too.
+    // Reflections and the light around (Source's cubemaps): a light probe for each kProbeCell-wide square of the
+    // level, taken where the eye is near (the kProbeSlots nearest), a face a frame, again when the level or the sky
+    // changes; and one of the sky alone. size: each probe's side in texels (32 .. 512), 0: none (the sky's gradient).
+    void setReflections(int size);
+    int reflections() const { return probeSize_; }
+    // every probe near the last frame's eye taken (a picture drawn once draws until then)
+    bool probesSettled() const {
+        if (probeSize_ <= 0) return true;
+        if (!skyProbeReady_ || probeBusy_ >= 0) return false;
+        for (const ProbeSlot& q : probes_)
+            if (q.used && q.face < 6) return false;
+        return true;
+    }
+    static constexpr double kProbeCell = 50;
+    static constexpr int kProbeSlots = 16;
+    static constexpr int kProbeLevels = 7;   // (Shading.cpp's: roughness 0, 0.2 .. 1, then diffuse)
     void setDetailReach(bool on) { detailReach_ = on; }
     bool detailReach() const { return detailReach_; }
     // (Spatia's: a tree 10 m tall goes at 550 m, a 1 m bush at 55 m, thinning out over the last 30%)
@@ -324,6 +340,30 @@ private:
     gpu::Device& dev_;
     Decode decode_;
     Program face_, faceMask_, line_, sky_, flat_, depth_, ao_, aoBlend_, volume_, overlay_;
+    // Light probes (setReflections)
+    Program probeSky_, probePack_, probeFilter_;
+    struct ProbeSlot {
+        bool used = false, ready = false;   // (ready: its layers hold a capture, maybe an older one)
+        int cx = 0, cy = 0;                 // its square
+        Vec3 pos, bmin, bmax;
+        int face = 0;                       // the next face to draw (6: up to date)
+    };
+    std::array<ProbeSlot, kProbeSlots> probes_{};
+    int probeSize_ = 0, probeMade_ = 0, probeBusy_ = -1;
+    gpu::Texture probeArray_, probeFaces_, probeDepth_, probeBase_[3], probeNone_;
+    bool skyProbeReady_ = false, capturing_ = false;
+    uint64_t skyKey_ = 0, sceneKey_ = 0, sceneKeySeen_ = 0;
+    std::chrono::steady_clock::time_point sceneChanged_{};
+    void updateProbes(const Document& doc, const Camera& cam, const Casters& casters, const Vec3& mn, const Vec3& mx);
+    bool makeProbeTextures();
+    void freeProbes();
+    void captureSkyProbe(const Document& doc);
+    void filterProbe(int firstLayer);
+    double groundUnder(const Casters& casters, double x, double y, double top) const;
+    void setProbeUniforms();
+    uint64_t boundsKey_ = 0;   // (render's sceneBounds: the model's, kept while nothing in it changes)
+    Vec3 boundsMin_, boundsMax_;
+    bool boundsAny_ = false;
     gpu::Texture overlayTex_;
     std::map<std::pair<std::string, int>, std::unique_ptr<Program>> surfaceProgs_;   // by (source, layout); "" the standard
     std::map<std::string, std::string> surfaceLogs_;                               // by source: a shader that does not build

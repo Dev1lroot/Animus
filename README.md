@@ -45,6 +45,13 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
   for modelling; grass cards and cut-out leaves, one plane seen from both sides, excepted), foliage is matte, and cut-out
   pictures keep their colour in their mipmaps (`bleedTransparent`). `setShadowMapSize` sets their sides (Spatia: by its Video
   settings).
+- Light probes (`setReflections`, Source's cubemaps): reflections and the light around (shade lit by what is near,
+  rooms darker than the open) from the scene itself. A probe of the sky alone, and one for each 50 m square of the
+  level near the eye (the 16 nearest, standing at head height over its ground), each every direction folded into an
+  octahedral square, filtered into six roughnesses and the diffuse light, in one texture array. They are taken a face
+  a frame (no hitch), again when the sky, the sun or a lamp changes (at once) or the level does (a second after),
+  without far detail nor what moves. Reflections are corrected to the square's box. Its size: Forma's View > Render >
+  Reflections, Spatia's Video settings (Off, 64, 128, 256).
 
 `func_detail` and `func_water` are still: Game Mode never takes them apart into moving parts (`EntityProps::moves`).
 Detail collides if its component does, and water never does, so it is swum in.

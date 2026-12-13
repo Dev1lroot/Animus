@@ -307,7 +307,8 @@ in vec4 vMaskSel; in vec4 vMaskBelow; flat in vec4 vMaskRegion;
 
 // The chunks every lit face's program starts with (render/Shading.h, the shadows between).
 std::string litHead() {
-    std::string s = shading::glslEnvironment();
+    std::string s = "#define AN_PROBES 1\n";   // (light probes: Shading.cpp)
+    s += shading::glslEnvironment();
     s += kShadowGlsl;
     s += shading::glslLights();
     s += kLightShadowsGlsl;
@@ -590,6 +591,111 @@ void main() {
         vec3 g = o + dir * (-o.z / dir.z);
         fragColor.rgb *= 1.0 - 0.35 * (1.0 - shadowAt(g, vec3(0.0, 0.0, 1.0)));
     }
+}
+)";
+
+// Light probes (setReflections; read by Shading.cpp's an_probe*): every direction folded into a square (octahedral).
+const char* kOctGlsl = R"(
+vec2 oct_encode(vec3 v) {
+    v /= abs(v.x) + abs(v.y) + abs(v.z);
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return v.xy * 0.5 + 0.5;
+}
+vec3 oct_decode(vec2 uv) {
+    vec2 e = uv * 2.0 - 1.0;
+    vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+}
+vec3 to_lin(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
+)";
+
+// The sky alone, every way (linear): the sky's probe.
+const char* kProbeSkyMain = R"(
+in vec2 vUv;
+uniform vec4 uHorizon; uniform vec4 uBg;
+uniform bool uUseSky; uniform bool uUseGround;
+out vec4 fragColor;
+void main() {
+    vec3 dir = oct_decode(vUv);
+    vec3 c;
+    if (dir.z >= 0.0 && !uUseSky) c = uBg.rgb;
+    else if (dir.z < 0.0 && !uUseGround) c = uUseSky ? uHorizon.rgb : uBg.rgb;
+    else c = an_skyColor(dir);
+    fragColor = vec4(to_lin(c), 1.0);
+}
+)";
+
+// The six faces drawn from a probe (a cube's: display colours) folded into its square, made linear; uTaps x uTaps
+// looks a texel (a small square: each of its texels sees many of the faces').
+const char* kProbePackMain = R"(
+in vec2 vUv;
+uniform sampler2DArray uFaces;
+uniform vec3 uFwd[6]; uniform vec3 uRight[6]; uniform vec3 uUp[6];
+uniform int uTaps; uniform float uTexel;
+out vec4 fragColor;
+vec3 look(vec3 d) {
+    int best = 0;
+    float bd = -2.0;
+    for (int i = 0; i < 6; ++i) {
+        float k = dot(d, uFwd[i]);
+        if (k > bd) { bd = k; best = i; }
+    }
+    vec2 xy = vec2(dot(d, uRight[best]), dot(d, uUp[best])) / bd;
+    return texture(uFaces, vec3(xy * 0.5 + 0.5, float(best))).rgb;
+}
+void main() {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < uTaps; ++i)
+        for (int j = 0; j < uTaps; ++j) {
+            vec2 o = (vec2(i, j) + 0.5) / float(uTaps) - 0.5;
+            sum += to_lin(look(oct_decode(vUv + o * uTexel)));
+        }
+    fragColor = vec4(sum / float(uTaps * uTaps), 1.0);
+}
+)";
+
+// A probe's levels from its square: 0 as it is, 1 what a face of roughness uRough reflects (GGX), 2 the light falling
+// on a face (cosine).
+const char* kProbeFilterMain = R"(
+in vec2 vUv;
+uniform sampler2D uBase;
+uniform float uRough; uniform int uMode;
+out vec4 fragColor;
+vec2 hammersley(int i, int n) {
+    uint b = uint(i);
+    b = (b << 16u) | (b >> 16u);
+    b = ((b & 0x55555555u) << 1u) | ((b & 0xAAAAAAAAu) >> 1u);
+    b = ((b & 0x33333333u) << 2u) | ((b & 0xCCCCCCCCu) >> 2u);
+    b = ((b & 0x0F0F0F0Fu) << 4u) | ((b & 0xF0F0F0F0u) >> 4u);
+    b = ((b & 0x00FF00FFu) << 8u) | ((b & 0xFF00FF00u) >> 8u);
+    return vec2(float(i) / float(n), float(b) * 2.3283064365386963e-10);
+}
+void main() {
+    if (uMode == 0) { fragColor = vec4(texture(uBase, vUv).rgb, 1.0); return; }
+    vec3 N = oct_decode(vUv);
+    vec3 T = normalize(cross(abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), N)), B = cross(N, T);
+    const int n = 96;
+    float a = uRough * uRough;
+    vec3 sum = vec3(0.0);
+    float w = 0.0;
+    for (int i = 0; i < n; ++i) {
+        vec2 u = hammersley(i, n);
+        float phi = 6.2831853 * u.y;
+        if (uMode == 2) {
+            float r = sqrt(u.x);
+            vec3 L = T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(1.0 - u.x, 0.0));
+            sum += texture(uBase, oct_encode(L)).rgb;
+            w += 1.0;
+        } else {
+            float ct = sqrt((1.0 - u.x) / (1.0 + (a * a - 1.0) * u.x)), st = sqrt(max(1.0 - ct * ct, 0.0));
+            vec3 H = T * (st * cos(phi)) + B * (st * sin(phi)) + N * ct;
+            vec3 L = 2.0 * dot(N, H) * H - N;
+            float nl = dot(N, L);
+            if (nl > 0.0) { sum += texture(uBase, oct_encode(L)).rgb * nl; w += nl; }
+        }
+    }
+    fragColor = vec4(sum / max(w, 1e-4), 1.0);
 }
 )";
 
@@ -896,6 +1002,10 @@ bool SceneRenderer::initialize(std::string* log) {
                std::string(shading::glslEnvironment()) + kShadowGlsl + shading::glslLights() + kLightShadowsGlsl + kVolumeMain,
                Layout::Screen, {}};
     overlay_ = {kScreenVS, kOverlayFS, Layout::Screen, {}};
+    probeSky_ = {kScreenVS, std::string(shading::glslEnvironment()) + kShadowGlsl + shading::glslSky() + kOctGlsl + kProbeSkyMain,
+                 Layout::Screen, {}};
+    probePack_ = {kScreenVS, std::string(kOctGlsl) + kProbePackMain, Layout::Screen, {}};
+    probeFilter_ = {kScreenVS, std::string(kOctGlsl) + kProbeFilterMain, Layout::Screen, {}};
     // each built once now, so that a shader that does not build is told at once
     bool ok = true;
     auto check = [&](Program& p, const State& s, const char* what) {
@@ -939,6 +1049,10 @@ bool SceneRenderer::initialize(std::string* log) {
     gpu::TextureDesc rd;
     rd.format = Format::RGBA32F;
     for (gpu::Texture& t : rtTex_) t = dev_.createTexture(rd, zero);
+    gpu::TextureDesc nd;   // (bound as the probes while there are none)
+    nd.layers = 1;
+    nd.format = Format::RGBA16F;
+    probeNone_ = dev_.createTexture(nd, zero);
     clock_ = std::chrono::steady_clock::now();
     initialized_ = shadowTex_ && screenTri_;
     if (!initialized_ && log) *log += "the shadow map could not be made\n";
@@ -952,7 +1066,12 @@ void SceneRenderer::cleanup() {
     freeMesh(top_);
     for (auto& [d, g] : defs_) freeMesh(g);
     defs_.clear();
-    for (Program* p : {&face_, &faceMask_, &line_, &sky_, &flat_, &depth_, &ao_, &aoBlend_, &volume_, &overlay_}) freeProgram(*p);
+    for (Program* p : {&face_, &faceMask_, &line_, &sky_, &flat_, &depth_, &ao_, &aoBlend_, &volume_, &overlay_, &probeSky_,
+                       &probePack_, &probeFilter_})
+        freeProgram(*p);
+    freeProbes();
+    if (probeNone_) dev_.destroy(probeNone_);
+    probeNone_ = {};
     if (overlayTex_) dev_.destroy(overlayTex_);
     overlayTex_ = {};
     for (auto& [k, p] : surfaceProgs_) freeProgram(*p);
@@ -1036,7 +1155,8 @@ uint64_t SceneRenderer::castersKey(const Casters& casters, const Mat4& vp) {
 }
 
 void SceneRenderer::invalidate() {
-    shadowKey_ = nearKey_ = 0;
+    shadowKey_ = nearKey_ = boundsKey_ = 0;
+    skyKey_ = sceneKey_ = 0;   // (the probes taken again)
     top_.revision = 0;
     for (auto& [d, g] : defs_) g.revision = 0;
     builtMatRevision_ = 0;
@@ -1995,6 +2115,336 @@ void SceneRenderer::setFrameUniforms() {
     dev_.uniformInt("uRtInstBase", rtInstBase_);
     static const char* const kRtNames[3] = {"uRtNodes", "uRtTris", "uRtScene"};
     for (int k = 0; k < 3; ++k) dev_.texture(kRtNames[k], rtTex_[k], kClampNearest);
+    setProbeUniforms();
+}
+
+// ---- Light probes -------------------------------------------------------------------------------------------------
+
+void SceneRenderer::setReflections(int size) {
+    size = size <= 0 ? 0 : std::clamp(size, 32, 512);
+    if (size == probeSize_) return;
+    probeSize_ = size;
+    if (!size) freeProbes();
+}
+
+void SceneRenderer::freeProbes() {
+    for (gpu::Texture* t : {&probeArray_, &probeFaces_, &probeDepth_, &probeBase_[0], &probeBase_[1], &probeBase_[2]}) {
+        if (*t) dev_.destroy(*t);
+        *t = {};
+    }
+    probeMade_ = 0;
+    probeBusy_ = -1;
+    probes_ = {};
+    skyProbeReady_ = false;
+    skyKey_ = sceneKey_ = sceneKeySeen_ = 0;
+}
+
+bool SceneRenderer::makeProbeTextures() {
+    if (probeMade_ == probeSize_ && probeArray_) return true;
+    freeProbes();
+    const int n = probeSize_;
+    gpu::TextureDesc d;
+    d.width = d.height = n;
+    d.format = Format::RGBA16F;
+    d.target = true;
+    d.layers = (1 + kProbeSlots) * kProbeLevels;
+    probeArray_ = dev_.createTexture(d);
+    d.layers = 0;
+    probeBase_[0] = dev_.createTexture(d);
+    d.width = d.height = std::max(8, n / 4);
+    probeBase_[1] = dev_.createTexture(d);
+    d.width = d.height = 8;
+    probeBase_[2] = dev_.createTexture(d);
+    gpu::TextureDesc f;
+    f.width = f.height = n;
+    f.format = Format::RGBA8;
+    f.target = true;
+    f.layers = 6;
+    probeFaces_ = dev_.createTexture(f);
+    f.layers = 0;
+    f.format = Format::Depth32F;
+    probeDepth_ = dev_.createTexture(f);
+    if (!probeArray_ || !probeBase_[0] || !probeBase_[1] || !probeBase_[2] || !probeFaces_ || !probeDepth_) {
+        freeProbes();
+        probeSize_ = 0;   // (not to be tried again every frame)
+        return false;
+    }
+    probeMade_ = n;
+    return true;
+}
+
+void SceneRenderer::setProbeUniforms() {
+    const bool on = probeSize_ > 0 && skyProbeReady_ && probeArray_;
+    dev_.uniformInt("uProbesOn", on);
+    dev_.texture("uProbes", on ? probeArray_ : probeNone_, kClampLinear);
+    int n = 0;
+    float pos[kProbeSlots * 4], mn[kProbeSlots * 4], mx[kProbeSlots * 4];
+    if (on && !capturing_)
+        for (int i = 0; i < kProbeSlots; ++i) {
+            const ProbeSlot& q = probes_[i];
+            if (!q.used || !q.ready) continue;
+            const float a[4] = {(float)q.pos.x, (float)q.pos.y, (float)q.pos.z, float((1 + i) * kProbeLevels)};
+            const float b[4] = {(float)q.bmin.x, (float)q.bmin.y, (float)q.bmin.z, 0};
+            const float c[4] = {(float)q.bmax.x, (float)q.bmax.y, (float)q.bmax.z, 0};
+            std::copy(a, a + 4, pos + n * 4), std::copy(b, b + 4, mn + n * 4), std::copy(c, c + 4, mx + n * 4);
+            ++n;
+        }
+    dev_.uniformInt("uProbeCount", n);
+    if (n) {
+        dev_.uniform("uProbePos", pos, 4, n);
+        dev_.uniform("uProbeMin", mn, 4, n);
+        dev_.uniform("uProbeMax", mx, 4, n);
+    }
+}
+
+void SceneRenderer::captureSkyProbe(const Document& doc) {
+    const RenderStyle& st = doc.style;
+    State s;
+    s.color = Format::RGBA16F, s.depth = Format::None;
+    s.depthTest = s.depthWrite = false;
+    gpu::Pipeline p = pipeline(probeSky_, s);
+    if (!p) return;
+    for (const gpu::Texture& t : probeBase_) {
+        const gpu::TextureDesc td = dev_.describe(t);
+        gpu::Pass pass;
+        pass.color = t;
+        pass.viewport[2] = td.width, pass.viewport[3] = td.height;
+        dev_.beginPass(pass);
+        ++frame_;
+        dev_.bind(p);
+        if (use(p)) setFrameUniforms();
+        setColor(dev_, "uHorizon", st.horizonColor);
+        setColor(dev_, "uBg", st.background);
+        dev_.uniformInt("uUseSky", st.sky);
+        dev_.uniformInt("uUseGround", st.ground);
+        fullScreen();
+        dev_.endPass();
+    }
+}
+
+void SceneRenderer::filterProbe(int firstLayer) {
+    State s;
+    s.color = Format::RGBA16F, s.depth = Format::None;
+    s.depthTest = s.depthWrite = false;
+    gpu::Pipeline p = pipeline(probeFilter_, s);
+    if (!p) return;
+    // level: its base (0 the sharpest) and what is made of it
+    static const struct { int base, mode; float rough; } kLevel[kProbeLevels] = {
+        {0, 0, 0.0f}, {0, 1, 0.2f}, {1, 1, 0.4f}, {2, 1, 0.6f}, {2, 1, 0.8f}, {2, 1, 1.0f}, {2, 2, 1.0f}};
+    for (int l = 0; l < kProbeLevels; ++l) {
+        gpu::Pass pass;
+        pass.color = probeArray_;
+        pass.layer = firstLayer + l;
+        pass.viewport[2] = pass.viewport[3] = probeMade_;
+        dev_.beginPass(pass);
+        dev_.bind(p);
+        use(p);
+        dev_.texture("uBase", probeBase_[kLevel[l].base], kClampLinear);
+        dev_.uniformInt("uMode", kLevel[l].mode);
+        dev_.uniform1("uRough", kLevel[l].rough);
+        fullScreen();
+        dev_.endPass();
+    }
+}
+
+double SceneRenderer::groundUnder(const Casters& casters, double x, double y, double top) const {
+    // the highest face under (x, y) below top, by the meshes' triangles (local: the vertical line taken into each)
+    double best = -std::numeric_limits<double>::infinity();
+    for (const auto& [g, xf] : casters) {
+        if (!g->bany) continue;
+        const Mat4 inv = xf.inverted();
+        const Vec3 o = inv.transformPoint(Vec3(x, y, 0)), d = inv.transformDir(Vec3(0, 0, 1));
+        double t0 = -std::numeric_limits<double>::infinity(), t1 = std::numeric_limits<double>::infinity();
+        bool miss = false;
+        for (int a = 0; a < 3 && !miss; ++a) {
+            if (std::fabs(d[a]) < 1e-12) {
+                miss = o[a] < g->bmin[a] || o[a] > g->bmax[a];
+                continue;
+            }
+            double ta = (g->bmin[a] - o[a]) / d[a], tb = (g->bmax[a] - o[a]) / d[a];
+            if (ta > tb) std::swap(ta, tb);
+            t0 = std::max(t0, ta), t1 = std::min(t1, tb);
+            miss = t0 > t1;
+        }
+        if (miss) continue;
+        for (const std::vector<float>& tris : g->faceTris)
+            for (size_t i = 0; i + 8 < tris.size(); i += 9) {
+                const Vec3 a(tris[i], tris[i + 1], tris[i + 2]), b(tris[i + 3], tris[i + 4], tris[i + 5]),
+                    c(tris[i + 6], tris[i + 7], tris[i + 8]);
+                const Vec3 e1 = b - a, e2 = c - a, h = d.cross(e2);
+                const double det = e1.dot(h);
+                if (std::fabs(det) < 1e-12) continue;
+                const Vec3 sv = o - a;
+                const double u = sv.dot(h) / det;
+                if (u < 0 || u > 1) continue;
+                const Vec3 q = sv.cross(e1);
+                const double v = d.dot(q) / det;
+                if (v < 0 || u + v > 1) continue;
+                const double z = xf.transformPoint(o + d * (e2.dot(q) / det)).z;
+                if (z < top && z > best) best = z;
+            }
+    }
+    return best;
+}
+
+void SceneRenderer::updateProbes(const Document& doc, const Camera& cam, const Casters& casters, const Vec3& mn, const Vec3& mx) {
+    if (probeSize_ <= 0 || !makeProbeTextures()) return;
+    const RenderStyle& st = doc.style;
+    // the sky's probe, again when the sky or the sun changes (and the others relit)
+    uint64_t k = 1469598103934665603ull;
+    auto mix = [&](double v) {
+        uint64_t b;
+        std::memcpy(&b, &v, 8);
+        k = (k ^ b) * 1099511628211ull;
+    };
+    for (const Vec3* v : {&env_.light, &env_.sunColor, &env_.skyAmbient, &env_.groundAmbient, &env_.envSky, &env_.envHorizon,
+                          &env_.envGround})
+        mix(v->x), mix(v->y), mix(v->z);
+    for (const Color* c : {&st.horizonColor, &st.background}) mix(c->r), mix(c->g), mix(c->b);
+    mix(env_.sunOn), mix(st.sky), mix(st.ground);
+    // and the lamps (switched, moved, recoloured: what the probes saw of them)
+    mix(lightCount_);
+    for (const float* a : {lights_.pos, lights_.dir, lights_.color, lights_.param})
+        for (int i = 0; i < lightCount_ * 3; ++i) mix(a[i]);
+    for (int i = 0; i < lightCount_; ++i) mix(lights_.inner[i]);
+    if (k != skyKey_) {
+        skyKey_ = k;
+        captureSkyProbe(doc);
+        filterProbe(0);
+        skyProbeReady_ = true;
+        // (lit otherwise now: the sky's probe till each is taken again, not the old light)
+        for (ProbeSlot& q : probes_) q.face = 0, q.ready = false;
+        probeBusy_ = -1;
+    }
+    // the level's, again a second after it last changed (not at every step of an edit, nor of a door)
+    const uint64_t sk = castersKey(casters, Mat4());
+    const auto now = std::chrono::steady_clock::now();
+    if (sk != sceneKeySeen_) sceneKeySeen_ = sk, sceneChanged_ = now;
+    if (sk != sceneKey_ && (sceneKey_ == 0 || now - sceneChanged_ > std::chrono::seconds(1))) {
+        sceneKey_ = sk;
+        for (ProbeSlot& q : probes_) q.face = 0;
+    }
+    // the squares nearest the eye that the level reaches, nearest first
+    const double C = kProbeCell;
+    const int ecx = (int)std::floor(cam.eye.x / C), ecy = (int)std::floor(cam.eye.y / C);
+    std::vector<std::pair<double, std::pair<int, int>>> want;
+    for (int dy = -3; dy <= 3; ++dy)
+        for (int dx = -3; dx <= 3; ++dx) {
+            const int cx = ecx + dx, cy = ecy + dy;
+            if ((cx + 1) * C < mn.x || cx * C > mx.x || (cy + 1) * C < mn.y || cy * C > mx.y) continue;
+            want.push_back({std::hypot((cx + 0.5) * C - cam.eye.x, (cy + 0.5) * C - cam.eye.y), {cx, cy}});
+        }
+    std::sort(want.begin(), want.end());
+    if ((int)want.size() > kProbeSlots) want.resize(kProbeSlots);
+    for (int i = 0; i < kProbeSlots; ++i) {
+        ProbeSlot& q = probes_[i];
+        if (!q.used) continue;
+        bool kept = false;
+        for (const auto& w : want) kept = kept || (w.second.first == q.cx && w.second.second == q.cy);
+        if (!kept) {
+            q = ProbeSlot();
+            if (probeBusy_ == i) probeBusy_ = -1;
+        }
+    }
+    for (const auto& w : want) {
+        bool have = false;
+        for (const ProbeSlot& q : probes_) have = have || (q.used && q.cx == w.second.first && q.cy == w.second.second);
+        if (have) continue;
+        for (ProbeSlot& q : probes_)
+            if (!q.used) {
+                q = ProbeSlot();
+                q.used = true;
+                q.cx = w.second.first, q.cy = w.second.second;
+                // (in the middle of what of its square the level covers: a small model's probe stands in it)
+                const double x = (std::max(q.cx * C, mn.x) + std::min((q.cx + 1) * C, mx.x)) * 0.5,
+                             y = (std::max(q.cy * C, mn.y) + std::min((q.cy + 1) * C, mx.y)) * 0.5;
+                const double g = groundUnder(casters, x, y, mx.z + 1);
+                q.pos = Vec3(x, y, std::isfinite(g) ? g + 1.7 : std::clamp(cam.eye.z, mn.z, mx.z));
+                q.bmin = Vec3(q.cx * C, q.cy * C, std::min(mn.z, q.pos.z) - 1);
+                q.bmax = Vec3((q.cx + 1) * C, (q.cy + 1) * C, std::max(mx.z, q.pos.z) + 1);
+                break;
+            }
+    }
+    // a face of one of them a frame: the nearest that is not up to date
+    if (probeBusy_ < 0)
+        for (const auto& w : want)
+            for (int i = 0; i < kProbeSlots && probeBusy_ < 0; ++i)
+                if (probes_[i].used && probes_[i].cx == w.second.first && probes_[i].cy == w.second.second && probes_[i].face < 6)
+                    probeBusy_ = i;
+    if (probeBusy_ < 0) return;
+    ProbeSlot& q = probes_[probeBusy_];
+    static const Vec3 kFwd[6] = {Vec3(1, 0, 0), Vec3(-1, 0, 0), Vec3(0, 1, 0), Vec3(0, -1, 0), Vec3(0, 0, 1), Vec3(0, 0, -1)};
+    static const Vec3 kUp[6] = {Vec3(0, 0, 1), Vec3(0, 0, 1), Vec3(0, 0, 1), Vec3(0, 0, 1), Vec3(0, 1, 0), Vec3(0, 1, 0)};
+    auto faceCam = [&](int f) {
+        Camera c;
+        c.eye = q.pos;
+        c.target = q.pos + kFwd[f] * 10.0;
+        c.up = kUp[f];
+        c.fovY = 90;
+        c.perspective = true;
+        c.setViewport(probeMade_, probeMade_);
+        c.setSceneRadius(q.pos, std::max((mx - mn).length(), 100.0));
+        return c;
+    };
+    const int savedW = vpW_, savedH = vpH_, savedSamples = targetSamples_;
+    const Format savedColor = targetColor_, savedDepth = targetDepth_;
+    vpW_ = vpH_ = probeMade_;
+    targetColor_ = Format::RGBA8, targetDepth_ = Format::Depth32F, targetSamples_ = 1;
+    capturing_ = true;
+    ++frame_;
+    {
+        const Camera c = faceCam(q.face);
+        gpu::Pass pass;
+        pass.color = probeFaces_;
+        pass.layer = q.face;
+        pass.depth = probeDepth_;
+        pass.clear[0] = st.background.r, pass.clear[1] = st.background.g, pass.clear[2] = st.background.b;
+        pass.viewport[2] = pass.viewport[3] = probeMade_;
+        dev_.beginPass(pass);
+        drawBackground(doc, c);
+        const Mat4 vp = c.viewProjection();
+        for (const auto& [g, xf] : casters)
+            if (!outsideView(*g, xf, vp)) drawMeshFaces(*g, doc, c, xf, 0.0f);
+        dev_.endPass();
+    }
+    capturing_ = false;
+    ++frame_;
+    vpW_ = savedW, vpH_ = savedH, targetSamples_ = savedSamples, targetColor_ = savedColor, targetDepth_ = savedDepth;
+    if (++q.face < 6) return;
+    // all six: folded into its square at three sizes, then its levels
+    State s;
+    s.color = Format::RGBA16F, s.depth = Format::None;
+    s.depthTest = s.depthWrite = false;
+    gpu::Pipeline p = pipeline(probePack_, s);
+    if (p) {
+        float fw[18], rt[18], up[18];
+        for (int f = 0; f < 6; ++f) {
+            const Camera c = faceCam(f);
+            const Vec3 a = c.forward(), b = c.right(), u = c.trueUp();
+            for (int j = 0; j < 3; ++j) fw[f * 3 + j] = (float)a[j], rt[f * 3 + j] = (float)b[j], up[f * 3 + j] = (float)u[j];
+        }
+        static const int kTaps[3] = {1, 4, 8};
+        for (int b = 0; b < 3; ++b) {
+            const int n = dev_.describe(probeBase_[b]).width;
+            gpu::Pass pass;
+            pass.color = probeBase_[b];
+            pass.viewport[2] = pass.viewport[3] = n;
+            dev_.beginPass(pass);
+            dev_.bind(p);
+            use(p);
+            dev_.texture("uFaces", probeFaces_, kClampLinear);
+            dev_.uniform("uFwd", fw, 3, 6);
+            dev_.uniform("uRight", rt, 3, 6);
+            dev_.uniform("uUp", up, 3, 6);
+            dev_.uniformInt("uTaps", kTaps[b]);
+            dev_.uniform1("uTexel", 1.0f / n);
+            fullScreen();
+            dev_.endPass();
+        }
+        filterProbe((1 + probeBusy_) * kProbeLevels);
+        q.ready = true;
+    }
+    probeBusy_ = -1;
 }
 
 void SceneRenderer::drawObjects(const Document& doc, const Camera& cam, double dpr) {
@@ -2499,16 +2949,29 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
         uploadRayScene(all);
         rtOn_ = !rayScene_.empty();
     }
-    if ((st.shadows || cinematic) && lightDir_.z > 0.02 && solidStyle) {
-        Vec3 mn, mx, amn, amx;
-        bool any = false, anyActive = false;
-        modelBounds(ms, mn, mx, any);
-        active.bounds(amn, amx, anyActive);
-        if (anyActive) {
-            if (!any) mn = amn, mx = amx;
-            for (int k = 0; k < 3; ++k) mn[k] = std::min(mn[k], amn[k]), mx[k] = std::max(mx[k], amx[k]);
-            any = true;
+    // the whole model's bounds: measured again only when something in it changed (every vertex of a big level and
+    // every placement is milliseconds a frame)
+    auto sceneBounds = [&](Vec3& mn, Vec3& mx) {
+        const uint64_t key = castersKey(all, Mat4());
+        if (key != boundsKey_) {
+            boundsKey_ = key;
+            Vec3 amn, amx;
+            bool any = false, anyActive = false;
+            modelBounds(ms, boundsMin_, boundsMax_, any);
+            active.bounds(amn, amx, anyActive);
+            if (anyActive) {
+                if (!any) boundsMin_ = amn, boundsMax_ = amx;
+                for (int k = 0; k < 3; ++k) boundsMin_[k] = std::min(boundsMin_[k], amn[k]), boundsMax_[k] = std::max(boundsMax_[k], amx[k]);
+                any = true;
+            }
+            boundsAny_ = any;
         }
+        mn = boundsMin_, mx = boundsMax_;
+        return boundsAny_;
+    };
+    if ((st.shadows || cinematic) && lightDir_.z > 0.02 && solidStyle) {
+        Vec3 mn, mx;
+        const bool any = sceneBounds(mn, mx);
         if (any) {
             renderShadowMap(all, mn, mx);
             shadowsOn_ = true;
@@ -2524,6 +2987,17 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
     bool haveDepth = false;
     if (ao || rays) haveDepth = renderSceneDepth(seen, cam);
     if (ao && haveDepth && aoTex_) computeAmbientOcclusion(cam);
+    // the light probes (reflections, the light around): the level as it stands, without far detail nor what moves
+    if (probeSize_ > 0 && solidStyle && !st.xray && st.faceStyle != RenderStyle::HiddenLine) {
+        Casters still{{&activeGpu, Mat4()}};
+        for (const Placed& p : placed) {
+            const EntityProps& e = ms.instances[p.inst].entity;
+            if (p.active && p.reach <= 0 && !e.detail() && !e.moves()) still.push_back({&meshGpu(doc, p.def), p.xf});
+        }
+        Vec3 mn, mx;
+        if (sceneBounds(mn, mx)) updateProbes(doc, cam, still, mn, mx);
+        if (!probesSettled()) animated_ = true;   // (drawn again, a probe's face a frame, till they are all taken)
+    }
     ++frame_;   // (the frame uniforms as they now are)
 
     gpu::Pass pass;

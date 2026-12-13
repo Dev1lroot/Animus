@@ -182,6 +182,64 @@ void srf_finish(inout Surface s, vec3 tint, vec3 ng) {
     }
 }
 
+// Light probes (Source's cubemaps): the surroundings seen from a point, every direction folded into a square
+// (octahedral), each kept as kProbeLevels layers of uProbes: reflections at roughness 0, 0.2 .. 1, then the light
+// falling on a face (diffuse). Layer 0's: the sky alone; a probe for each square of the level near the eye after it
+// (uProbePos: where it was taken, w its first layer; uProbeMin, uProbeMax: the box it serves, reflections corrected
+// to it). Only the scene renderer's faces have them (AN_PROBES).
+vec2 an_octEncode(vec3 v) {
+    v /= abs(v.x) + abs(v.y) + abs(v.z);
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return v.xy * 0.5 + 0.5;
+}
+vec3 an_octDecode(vec2 uv) {
+    vec2 e = uv * 2.0 - 1.0;
+    vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+}
+#ifdef AN_PROBES
+const int kProbeLevels = 7;
+uniform bool uProbesOn;
+uniform sampler2DArray uProbes;
+uniform int uProbeCount;
+uniform vec4 uProbePos[16]; uniform vec4 uProbeMin[16]; uniform vec4 uProbeMax[16];
+// the probe serving p: its first layer, where it was taken and its box (none: the sky's, layer 0)
+float an_probeAt(vec3 p, out vec3 at, out vec3 bmin, out vec3 bmax) {
+    for (int i = 0; i < uProbeCount; ++i)
+        if (all(greaterThanEqual(p, uProbeMin[i].xyz)) && all(lessThanEqual(p, uProbeMax[i].xyz))) {
+            at = uProbePos[i].xyz, bmin = uProbeMin[i].xyz, bmax = uProbeMax[i].xyz;
+            return uProbePos[i].w;
+        }
+    return 0.0;
+}
+vec3 an_probeRead(float layer, vec3 d) { return texture(uProbes, vec3(an_octEncode(d), layer)).rgb; }
+// The light falling on a face facing n at p (linear), scaled so that the sky's on a face looking up is the style's
+// sky ambient (the probes keep the level's brightness, the style its strength); sky: the baked sky light (the sky's
+// probe only: a probe of its own already sees what shades p).
+vec3 an_probeAmbient(vec3 n, vec3 p, float sky) {
+    vec3 at, bmin, bmax;
+    float base = an_probeAt(p, at, bmin, bmax);
+    vec3 up = an_probeRead(float(kProbeLevels - 1), vec3(0.0, 0.0, 1.0));
+    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    float k = dot(lin(uSkyAmbient), lum) / max(dot(up, lum), 1e-4);
+    return an_probeRead(base + float(kProbeLevels - 1), n) * k * (base > 0.5 ? 1.0 : sky);
+}
+// What a face of this roughness reflects along R at p (linear): from the box the probe serves, as if R met its walls.
+vec3 an_probeSpecular(vec3 R, vec3 p, float roughness, float sky) {
+    vec3 at, bmin, bmax;
+    float base = an_probeAt(p, at, bmin, bmax);
+    vec3 d = R;
+    if (base > 0.5) {
+        vec3 far = max((bmax - p) / R, (bmin - p) / R);
+        d = p + R * min(min(far.x, far.y), far.z) - at;
+    }
+    float l = clamp(roughness, 0.0, 1.0) * 5.0, l0 = floor(l);
+    vec3 c = mix(an_probeRead(base + l0, d), an_probeRead(base + min(l0 + 1.0, 5.0), d), l - l0);
+    return c * (base > 0.5 ? 1.0 : sky);
+}
+#endif
+
 // The plain look (a material with no maps, shader nor surface of its own): its display colour lit by the sky above,
 // the ground's bounce, the sun and the lights. sky: how much of the sky reaches p (baked shadows), 1 all of it.
 vec3 an_plainLit(vec3 base, vec3 n, vec3 p, float sky) {
@@ -195,6 +253,9 @@ vec3 an_plainLit(vec3 base, vec3 n, vec3 p, float sky) {
     }
     if (uSunOn) {
         vec3 lit = mix(uGroundAmbient, uSkyAmbient, n.z * 0.5 + 0.5) * sky;
+#ifdef AN_PROBES
+        if (uProbesOn) lit = unlin(an_probeAmbient(n, p, sky));
+#endif
         float sh = diff > 0.0 ? an_sunShadow(p, n) : 1.0;
         lit += uSunColor * diff * sh + extra;
         return min(base * lit, vec3(1.0));
@@ -258,6 +319,13 @@ vec4 an_shadePbr(Surface s, vec3 p, vec3 ng, vec3 V, float sky) {
     vec3 env = R.z >= 0.0 ? mix(uEnvHorizon, uEnvSky, pow(clamp(R.z, 0.0, 1.0), 0.45))
                           : mix(uEnvHorizon, uEnvGround, clamp(-R.z * 6.0, 0.0, 1.0));
     env = mix(lin(env), ambient, roughness * roughness);
+#ifdef AN_PROBES
+    if (uProbesOn && uSunOn) {
+        ambient = an_probeAmbient(N, p, sky);
+        env = an_probeSpecular(R, p, roughness, sky);
+        sky = 1.0;   // (in the probes' light already)
+    }
+#endif
     vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
     float a004 = min(r.x * r.x, exp(-9.28 * NoV)) * r.x + r.y;
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
