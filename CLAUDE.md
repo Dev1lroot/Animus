@@ -41,6 +41,21 @@ After a change, run `./build.sh test` here, then build and test both programs:
 - A change to the look shows in both programs. Check Forma's pictures (`forma --thumbnail` of its samples and
   examples, `--surface-samples`) before and after, and Spatia's (`spatia --screenshot`, on Vulkan and `--opengl`).
 
+## The mesh builder
+
+- render/MeshDraw.h turns a Mesh into triangles to draw: no GL either. Forma's Renderer::buildMesh (its chunks, mask
+  pages, upload) and Spatia's appendFormaMesh (Y up, its batches) both use it; what a face is drawn as is decided
+  there, once.
+- Forma's pictures must stay the same, pixel for pixel, through a change that means no new look: compare its
+  thumbnails before and after, as for the shading. Its self-test paints with the Texture Brush and checks the colour.
+
+## The GPU
+
+- render/Gpu.h is the only way Animus draws: no GL or Vulkan calls elsewhere. A change to it is made in both backends
+  (GpuVulkan.cpp, GpuGL.cpp) and checked by tests/test_render.cpp, which runs on Vulkan and on OpenGL (headless EGL).
+- Pictures lie as OpenGL's on both: a texture's first row is its bottom, clip space z from -1 to 1, counter-clockwise
+  faces in front. Keep it so: the shaders are written once.
+
 ## Public repository
 
 No one's own content (avatars, props, worlds made by or for people) goes into code, tests or docs. Use made-up names

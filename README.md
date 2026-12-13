@@ -19,7 +19,19 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
   uniforms through Qt, and Spatia through GL 3.3 (over Vulkan). Each keeps its own extras around it (Forma's editor
   styles and ray-traced shadows; Spatia's exposure, fog, baked shadows and skinning).
 
-One renderer for both (the meshes on the GPU, shadows, the rest of the frame) is to come.
+  What a mesh is drawn as is there too (`render/MeshDraw.h`): its faces in triangles, smoothed and textured as Forma
+  lays them out, its Texture Brush paint (painted layers and masks) and what its materials' surfaces make, in batches
+  by material and drawing order. Forma puts them in its chunks' buffers, and Spatia in its models' batches.
+
+- **The GPU** (`render/Gpu.h`): buffers, textures, pipelines and passes, the same calls on Vulkan 1.3 (written for it:
+  dynamic rendering, push descriptors) and on OpenGL 3.3 where there is no Vulkan (Windows builds, old GPUs). Shaders
+  are OpenGL's GLSL, compiled for Vulkan by glslang. Its test draws on both and reads the pictures back.
+
+One renderer for both, on the GPU layer, is being built: the scene (meshes, materials, paint, shadows, sky), then
+Forma's viewport and Spatia's world drawn by it.
+
+Animus fetches glslang (Khronos, BSD-style licences) and AMD's VulkanMemoryAllocator (MIT licence) when it builds with
+Vulkan.
 
 ## Using it
 

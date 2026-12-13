@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Animus' physics engine, as both programs use it: either way up, things fall, rest, roll to a stop, meet in the air.
 #include "physics/PhysicsEngine.h"
+#include "render/MeshDraw.h"
 
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -153,6 +155,54 @@ int main() {
         CHECK(asleep == 400);
     }
     CHECK(std::string(PhysicsEngine::credit()).find("Jolt") != std::string::npos);
+    {   // the mesh builder (render/MeshDraw): a square, red in front, see-through blue behind, green painted at a corner
+        Mesh m;
+        const Id a = m.addVertexRaw({0, 0, 0}), b = m.addVertexRaw({2, 0, 0}), c = m.addVertexRaw({2, 2, 0}), d = m.addVertexRaw({0, 2, 0});
+        for (auto [p, q] : {std::pair{a, b}, {b, c}, {c, d}, {d, a}}) m.addEdgeRaw(p, q);
+        const Id f = m.addFaceRaw({a, b, c, d}, {}, Vec3(0, 0, 1));
+        std::vector<Material> mats(3);
+        mats[0].color = Color(1, 0, 0);
+        mats[1].color = Color(0, 0, 1), mats[1].opacity = 0.5f;
+        mats[2].color = Color(0, 1, 0);
+        mats[0].setTileSize(2, 2);
+        mats[0].texture.data = std::make_shared<const std::vector<uint8_t>>(1, uint8_t(0));
+        m.faces[f].front.material = 0, m.faces[f].back.material = 1;
+        m.vertices[c].paint.push_back({2, 1.0f});
+        MeshDrawSource src;
+        src.mesh = &m;
+        src.materials = &mats;
+        const MeshDraw dr = buildMeshDraw(src);
+        CHECK(dr.batches.size() == 2 && dr.faceTris.size() == 1 && dr.faceTris[0].second.size() == 18);
+        const DrawBatch* face = nullptr;
+        const DrawBatch* paint = nullptr;
+        for (const DrawBatch& db : dr.batches) (db.paint ? paint : face) = &db;
+        CHECK(face && face->transparent && face->phase == 5 && face->verts.size() == 6 && face->texFront && face->matFront == 0);
+        CHECK(paint && paint->phase == 4 && paint->matFront == kNone && paint->verts.size() >= 3 && paint->verts.size() % 3 == 0);
+        bool frontUp = true, tiled = true, red = true, blueBehind = true;
+        for (const DrawVertex& v : face ? face->verts : std::vector<DrawVertex>()) {
+            frontUp = frontUp && std::fabs(v.n.z - 1) < 1e-9 && v.face == f && v.vertex != kNone;
+            tiled = tiled && std::fabs(std::fabs(v.uvF.x) + std::fabs(v.uvF.y) - (std::fabs(v.p.x) + std::fabs(v.p.y)) / 2) < 1e-9;
+            red = red && v.colF.r == 1 && v.colF.g == 0;
+            blueBehind = blueBehind && v.colB.b == 1 && std::fabs(v.colB.a - 0.5f) < 1e-6f;
+        }
+        CHECK(frontUp && tiled && red && blueBehind);
+        float most = 0, least = 1;
+        for (const DrawVertex& v : paint ? paint->verts : std::vector<DrawVertex>()) most = std::max(most, v.cover), least = std::min(least, v.cover);
+        CHECK(most == 1 && least == 0);   // (all of it at the painted corner, none at the others)
+        // the heat map: every face its colour, the back flagged as unpainted, no paint over it but its layers'
+        src.heat = [](Id, Id vid, Color& col) { return vid == kNone ? (col = Color(0.5f, 0.5f, 0.5f), true) : false; };
+        const MeshDraw hd = buildMeshDraw(src);
+        bool grey = !hd.batches.empty();
+        for (const DrawBatch& db : hd.batches)
+            if (!db.paint)
+                for (const DrawVertex& v : db.verts) grey = grey && v.colF.r == 0.5f && v.colB.a < 0 && !db.transparent;
+        CHECK(grey);
+        // a hidden face, or none asked for: nothing
+        m.faces[f].hidden = true;
+        src.heat = nullptr;
+        CHECK(buildMeshDraw(src).batches.empty());
+        CHECK(buildMeshDraw(src, {}, {}).batches.empty());
+    }
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
