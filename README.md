@@ -52,14 +52,25 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
   a frame (no hitch), again when the sky, the sun or a lamp changes (at once) or the level does (a second after),
   without far detail nor what moves. Reflections are corrected to the square's box. Its size: Forma's View > Render >
   Reflections, Spatia's Video settings (Off, 64, 128, 256).
-- Global illumination (`setGlobalIllumination`, DDGI): a grid of 24 x 24 x 12 probes round the eye (0.5 .. 2 m apart,
-  by the model's size; half a cell off round numbers) traces rays into the scene each frame through the ray scene's
-  tree (`rtTrace`: the nearest hit, its normal and its face's colour): the sun and the lamps there (a shadow ray each),
-  the light already bounced there, the sky where they miss. Each probe keeps the light from every direction and how
-  far it sees (so light does not leak through walls); one whose rays meet the backs of faces is inside something and
-  counts for nothing. A sealed room goes dark, one with a way in as light as what comes in. It stops tracing once
-  nothing has changed for 90 frames. It needs the light probes (their sky). Forma: View > Render > Global
-  Illumination; Spatia: Video settings (16, 32, 64 rays a probe).
+- Global illumination (`setGlobalIllumination`, DDGI): a grid of 32 x 32 x 12 probes round the eye (0.5 .. 1.5 m
+  apart, by the model's size; half a cell off round numbers; 3 m of it at least below the eye) traces rays into the
+  scene each frame through the ray scene's tree (`rtTrace`: the nearest hit, its normal and its face's colour): the
+  sun and the lamps there (a shadow ray each), the light already bounced there, the sky where they miss. Each probe
+  keeps the light from every direction (6 x 6 texels) and how far it sees (16 x 16), so light does not leak through
+  walls; the point lit is taken off its face towards the eye. A probe moves itself (at most 0.45 of a cell) out of
+  what it is inside and off faces it is too near; one still inside something counts for nothing. Light rays take
+  every triangle 0.5 mm wider all round (`RayScene::kSeal`), so cracks between faces meant to meet let no light in.
+  A sealed room goes dark, one with a way in as light as what comes in. It stops tracing once nothing has changed for
+  90 frames. It needs the light probes (their sky). Forma: View > Render > Global Illumination; Spatia: Video
+  settings (16, 32, 64 rays a probe).
+- A face turned from a light gets none of it, whatever its normal map bends its normal to.
+- Hardware ray tracing: where the GPU has Vulkan's ray queries (VK_KHR_ray_query: NVIDIA's RTX, AMD's RDNA 2 and
+  later, Intel's Arc, even llvmpipe; no SDK needed), the rays of global illumination, the cinematic look's sun and lamp
+  shadows trace through the GPU's own structures (`gpu::Device::createMeshAccel`, `createSceneAccel`, `accel`; built
+  in `SceneRenderer::uploadHwRays`: a mesh's once, its corners within 0.5 mm welded, the scene whenever anything
+  moves) instead of Animus' own tree in the shader. Elsewhere (OpenGL, Windows, older GPUs) Animus' own tracing does
+  the same. `ANIMUS_SOFTWARE_RAYS=1` forces Animus' own, `ANIMUS_NO_RAY_QUERY=1` keeps the device from turning them on.
+  A device shared with a host (Spatia's) says whether it has them on (`VulkanSetup::Shared::rayQuery`).
 
 `func_detail` and `func_water` are still: Game Mode never takes them apart into moving parts (`EntityProps::moves`).
 Detail collides if its component does, and water never does, so it is swum in.

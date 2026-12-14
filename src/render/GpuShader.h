@@ -24,6 +24,10 @@ struct ShaderSampler {
     uint32_t binding = 0;
     bool array = false, shadow = false;
 };
+struct ShaderAccel {   // a ray-traced scene (Device::accel): `layout(binding = n) uniform accelerationStructureEXT name;`
+    std::string name;
+    uint32_t binding = 0;
+};
 struct ShaderInput {
     std::string name;
     uint32_t location = 0;
@@ -33,6 +37,7 @@ struct CompiledShader {
     uint32_t blockSize = 0;                   // the uniforms' block (0: none)
     std::vector<ShaderUniform> uniforms;
     std::vector<ShaderSampler> samplers;
+    std::vector<ShaderAccel> accels;
     std::vector<ShaderInput> inputs;
 };
 

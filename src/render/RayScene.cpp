@@ -115,8 +115,9 @@ void RayScene::pack() {
         for (const Node& n : b.nodes) {
             const bool leaf = n.count > 0;
             const float a = (float)(leaf ? n.a + triBase : n.a + nodeBase);
-            nodes_.insert(nodes_.end(), {(float)n.mn.x, (float)n.mn.y, (float)n.mn.z, a, (float)n.mx.x, (float)n.mx.y, (float)n.mx.z,
-                                         (float)n.count});
+            const float g = kSeal;   // (wider by what the triangles are: a ray through a crack meets them)
+            nodes_.insert(nodes_.end(), {(float)n.mn.x - g, (float)n.mn.y - g, (float)n.mn.z - g, a, (float)n.mx.x + g, (float)n.mx.y + g,
+                                         (float)n.mx.z + g, (float)n.count});
         }
         for (size_t i = 0; i < b.tris.size(); ++i) {
             const auto& t = b.tris[i];
@@ -154,8 +155,8 @@ void RayScene::buildTop() {
                 hi[a] = std::max(hi[a], p[a]);
             }
         }
-        mn.push_back(lo);
-        mx.push_back(hi);
+        mn.push_back(lo - Vec3(kSeal, kSeal, kSeal));
+        mx.push_back(hi + Vec3(kSeal, kSeal, kSeal));
         valid.push_back(i);
         for (int a = 0; a < 3; ++a) {
             smn[a] = std::min(smn[a], lo[a]);

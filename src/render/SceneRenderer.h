@@ -145,7 +145,7 @@ public:
     // probe's a frame (8 .. 128), 0: none.
     void setGlobalIllumination(int rays) { giRays_ = rays <= 0 ? 0 : std::clamp(rays, 8, 128); }
     int globalIllumination() const { return giRays_; }
-    static constexpr int kGiDims[3] = {24, 24, 12};
+    static constexpr int kGiDims[3] = {32, 32, 12};
     // every probe near the last frame's eye taken (a picture drawn once draws until then)
     bool probesSettled() const {
         if (probeSize_ <= 0) return true;
@@ -375,11 +375,12 @@ private:
     int giRays_ = 0, giCur_ = 0, giCell_[3] = {0, 0, 0};
     bool giActive_ = false, giValid_ = false;
     double giSpacing_ = 0;
-    Vec3 giOrigin_;
+    Vec3 giOrigin_, giEye_;
+    static constexpr int kGiTile = 6, kGiDepthTile = 16;   // a probe's texels a side: its light, its distances (as Shading's)
     uint64_t giFrames_ = 0, giKey_ = 0;
     int giStill_ = 0;
     static constexpr int kGiSettle = 90;   // frames alike, after which its light is gathered (no more rays till a change)
-    gpu::Texture giRayTex_, giIrr_[2], giDepth_[2], giNone_;
+    gpu::Texture giRayTex_, giIrr_[2], giDepth_[2], giOff_[2], giNone_;
     void updateGi(const Casters& all, const Camera& cam, const Vec3& mn, const Vec3& mx);
     void freeGi();
     const std::vector<std::array<float, 3>>& albedoOf(const MeshGpu& g);
@@ -395,6 +396,23 @@ private:
     gpu::Buffer screenTri_;
     RayScene rayScene_;
     gpu::Texture rtTex_[3];
+    // the GPU's own ray tracing (ray queries: uploadHwRays), where the device has it, in place of rayScene_
+    bool hwRays_ = false;
+    struct HwMesh {
+        gpu::Accel accel;
+        uint64_t rev = 0;
+        bool made = false, used = false;
+        uint32_t base = 0;            // its first triangle's in hwTris_
+        std::vector<float> table;     // each triangle's colour and normal
+    };
+    std::unordered_map<const void*, HwMesh> hwMeshes_;
+    gpu::Accel hwScene_;
+    gpu::Texture hwTris_;
+    uint64_t hwSceneKey_ = 0;
+    size_t hwCount_ = 0;
+    double rtRadius_ = 1;
+    void uploadHwRays(const Casters& casters);
+    bool rtEmpty() const;
     uint64_t rtUploadedRev_ = 0;
     int rtInstBase_ = 0;
     bool rtOn_ = false;

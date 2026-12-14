@@ -107,7 +107,12 @@ bool compileShader(const std::string& vertexIn, const std::string& fragmentIn, C
     Varyings vary;
     vertex = placeVaryings(vertex, "out", vary, true);
     const std::string fragment = placeVaryings(fragmentIn, "in", vary, false);
-    const std::string vs = head + vertex, fs = head + fragment;
+    // (ray queries: the extension declared before anything else; the scenes they trace, by their bindings)
+    static const std::regex accelRe(R"(layout\s*\(\s*binding\s*=\s*(\d+)\s*\)\s*uniform\s+accelerationStructureEXT\s+(\w+)\s*;)");
+    const bool rays = fragment.find("rayQueryEXT") != std::string::npos || fragment.find("accelerationStructureEXT") != std::string::npos;
+    const std::string vhead = rays ? "#version 460\n#define AN_VULKAN 1\n#line 1\n" : head;
+    const std::string fhead = rays ? "#version 460\n#extension GL_EXT_ray_query : require\n#define AN_VULKAN 1\n#line 1\n" : head;
+    const std::string vs = vhead + vertex, fs = fhead + fragment;
 
     glslang::TShader v(EShLangVertex), f(EShLangFragment);
     glslang::TShader* shaders[2] = {&v, &f};
@@ -127,7 +132,7 @@ bool compileShader(const std::string& vertexIn, const std::string& fragmentIn, C
         s.setAutoMapLocations(true);
         s.setShiftBinding(glslang::EResSampler, 1);
         s.setShiftBinding(glslang::EResTexture, 1);
-        if (!s.parse(GetDefaultResources(), 450, ECoreProfile, false, false, msgs)) {
+        if (!s.parse(GetDefaultResources(), rays ? 460 : 450, ECoreProfile, false, false, msgs)) {
             error = std::string(i ? "fragment shader: " : "vertex shader: ") + s.getInfoLog();
             return false;
         }
@@ -144,6 +149,8 @@ bool compileShader(const std::string& vertexIn, const std::string& fragmentIn, C
         return false;
     }
     out = CompiledShader();
+    for (auto it = std::sregex_iterator(fragment.begin(), fragment.end(), accelRe); it != std::sregex_iterator(); ++it)
+        out.accels.push_back({(*it)[2].str(), uint32_t(std::atoi((*it)[1].str().c_str()))});
     glslang::SpvOptions opt;
     opt.disableOptimizer = false;
     glslang::GlslangToSpv(*prog.getIntermediate(EShLangVertex), out.vertex, &opt);

@@ -11,6 +11,7 @@
 #endif
 #include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -454,7 +455,24 @@ static void testBleed() {
 
 // Global illumination (setGlobalIllumination): inside a sealed room with thick walls the floor goes dark (no light
 // comes in); with its roof taken off it is lit by the sky again, less than out in the open.
-static void addQuad(Mesh& m, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& e, Id mat) {
+static void setEnv(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+static double gGap = 0;
+static double gFloor = 10;   // the ground's half width (the wider, the further apart the probes: 2 m at most)   // each quad pulled in by this at its edges: cracks between faces meant to meet
+static void addQuad(Mesh& m, const Vec3& a0, const Vec3& b0, const Vec3& c0, const Vec3& e0, Id mat) {
+    const Vec3 mid = (a0 + b0 + c0 + e0) * 0.25;
+    auto in = [&](const Vec3& p) {
+        const Vec3 d = mid - p;
+        const double l = d.length();
+        return l > 0 ? p + d * (gGap / l) : p;
+    };
+    const Vec3 a = in(a0), b = in(b0), c = in(c0), e = in(e0);
     Id v[4] = {m.addVertexRaw(a), m.addVertexRaw(b), m.addVertexRaw(c), m.addVertexRaw(e)};
     std::vector<Id> loop(v, v + 4);
     for (int i = 0; i < 4; ++i) m.addEdgeRaw(loop[i], loop[(i + 1) % 4]);
@@ -479,7 +497,8 @@ static void runGi(Device& d) {
         white.color = Color::rgb8(200, 200, 200);
         doc.state.materials.push_back(white);
         Mesh& m = doc.state.mesh;
-        addQuad(m, {-10, -10, 0}, {10, -10, 0}, {10, 10, 0}, {-10, 10, 0}, 0);
+        const double F = gFloor;
+        addQuad(m, {-F, -F, 0}, {F, -F, 0}, {F, F, 0}, {-F, F, 0}, 0);
         addBox(m, {-3, -3, 0.01}, {3, 3, 3.2}, false, roof, 0);    // (the walls' outsides)
         addBox(m, {-2.8, -2.8, 0.02}, {2.8, 2.8, 3.0}, true, roof, 0);   // (and insides)
         m.touch();
@@ -516,7 +535,34 @@ static void runGi(Device& d) {
     };
     const int sealedNoGi = floorOf(true, false, true), sealed = floorOf(true, true, true), open = floorOf(false, true, true),
               outside = floorOf(true, true, false);
-    std::printf("the floor: sealed room without GI %d, with %d; roofless %d; outside %d\n", sealedNoGi, sealed, open, outside);
+    gGap = 0.00001;   // (a hundredth of a millimetre between every face)
+    const int cracked = floorOf(true, true, true);
+    gGap = 0;
+    gFloor = 200;   // (probes 2 m apart: some fall in the walls, and move out of them)
+    const int wide = floorOf(true, true, true), wideOpen = floorOf(false, true, true);
+    gFloor = 10;
+    std::printf("the floor: sealed room without GI %d, with %d; cracked %d; roofless %d; outside %d; in a wide level %d, "
+                "roofless %d\n", sealedNoGi, sealed, cracked, open, outside, wide, wideOpen);
+    CHECK(wide >= 0 && wide < 12);
+    if (d.rayQueries()) {   // the GPU's own ray tracing and Animus' own: the same light
+        auto timed = [&](bool roof, double& ms) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int g = floorOf(roof, true, true);
+            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return g;
+        };
+        double hwMs = 0, swMs = 0, ms = 0;
+        const int hwSealed = timed(true, hwMs), hwOpen = timed(false, ms);
+        setEnv("ANIMUS_SOFTWARE_RAYS", "1");
+        const int swSealed = timed(true, swMs), swOpen = timed(false, ms);
+        setEnv("ANIMUS_SOFTWARE_RAYS", nullptr);
+        std::printf("ray queries: sealed %d (software %d), roofless %d (software %d); %.0f ms against %.0f\n", hwSealed, swSealed,
+                    hwOpen, swOpen, hwMs, swMs);
+        CHECK(hwSealed >= 0 && hwSealed < 25 && std::abs(hwSealed - swSealed) <= 4);
+        CHECK(std::abs(hwOpen - swOpen) <= 6);
+    }
+    CHECK(wideOpen > wide + 30);
+    CHECK(cracked >= 0 && cracked < 25);            // (cracks under half a millimetre let no light in)
     CHECK(sealed >= 0 && sealed < 25);              // (no light comes in: dark)
     CHECK(sealedNoGi > sealed + 30);                // (without it, lit by the sky through the walls)
     CHECK(open > sealed + 30 && open <= outside + 10);   // (a way in: lit, as much as comes in)

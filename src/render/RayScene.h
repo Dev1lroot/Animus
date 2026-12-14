@@ -30,6 +30,9 @@ class RayScene {
 public:
     // Triangles of one mesh in its own coordinates (9 floats per triangle).
     // key identifies the mesh, revision its contents: unchanged ones are kept.
+    // Cracks narrower than this (metres) between faces stop a ray (the shaders' rtTri widens each triangle by it):
+    // faces meant to meet, a millionth apart, let no light through.
+    static constexpr float kSeal = 0.0005f;
     // colors: each list's (a face's) display colour, kept with its triangles (rtTrace's); none: grey
     void setMesh(const void* key, uint64_t revision, const std::vector<std::vector<float>>& triLists,
                  const std::vector<std::array<float, 3>>* colors = nullptr);

@@ -207,52 +207,55 @@ const char* glslGi() {
 // mean square of the distance), so that light does not leak through walls. A closed room's goes to black; one with a
 // way in, as much as comes in. Raw light, as the sky's probe holds it (an_giAmbient scales it as an_probeAmbient does).
 uniform bool uGiOn;
-uniform sampler2D uGiIrr, uGiDepth;
+uniform sampler2D uGiIrr, uGiDepth, uGiOff;   // (uGiOff: how far each probe has moved, out of walls, in cells)
 uniform vec3 uGiOrigin; uniform float uGiSpacing; uniform vec3 uGiDims;
-const int kGiTile = 6, kGiTilesRow = 128;
+uniform vec3 uGiEye;
+const int kGiTile = 6, kGiDepthTile = 16, kGiTilesRow = 128;
 vec2 gi_oct(vec3 v) {
     v /= abs(v.x) + abs(v.y) + abs(v.z);
     if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
     return v.xy * 0.5 + 0.5;
 }
-vec2 gi_uv(int i, vec3 dir, vec2 size) {
-    vec2 tile = vec2(float(i % kGiTilesRow), float(i / kGiTilesRow)) * float(kGiTile);
-    return (tile + clamp(gi_oct(dir) * float(kGiTile), vec2(0.5), vec2(float(kGiTile) - 0.5))) / size;
+vec2 gi_uv(int i, vec3 dir, vec2 size, int ts) {
+    vec2 tile = vec2(float(i % kGiTilesRow), float(i / kGiTilesRow)) * float(ts);
+    return (tile + clamp(gi_oct(dir) * float(ts), vec2(0.5), vec2(float(ts) - 0.5))) / size;
 }
 vec3 gi_probePos(int i) {
     ivec3 dm = ivec3(uGiDims + 0.5);
     return uGiOrigin + vec3(float(i % dm.x), float((i / dm.x) % dm.y), float(i / (dm.x * dm.y))) * uGiSpacing;
 }
-// The light falling on a face facing n at p (raw), and how much the grid covers p (0 outside it, fading at its edge).
-vec4 gi_irradiance(vec3 p, vec3 n) {
+// The light falling on a face facing n at p (raw), seen from v (towards the eye), and how much the grid covers p (0
+// outside it, fading at its edge). The point is taken off the face, out along its normal and towards the eye, so that
+// the probes that count are those on the side it is seen from.
+vec4 gi_irradiance(vec3 p, vec3 n, vec3 v) {
     if (!uGiOn) return vec4(0.0);
-    vec3 sp = p + n * (0.25 * uGiSpacing);
+    vec3 sp = p + (n * 0.2 + v * 0.3) * uGiSpacing;
     vec3 q = (sp - uGiOrigin) / uGiSpacing, dm = uGiDims;
     vec3 edge = min(q, dm - 1.0 - q);
     float cover = clamp(min(min(edge.x, edge.y), edge.z), 0.0, 1.0);
     if (cover <= 0.0) return vec4(0.0);
     vec3 b = floor(min(q, dm - 1.001)), f = q - b;
-    vec2 size = vec2(textureSize(uGiIrr, 0));
+    vec2 size = vec2(textureSize(uGiIrr, 0)), dsize = vec2(textureSize(uGiDepth, 0));
     vec3 sum = vec3(0.0);
     float ws = 0.0;
     for (int c = 0; c < 8; ++c) {
         vec3 off = vec3(float(c & 1), float((c >> 1) & 1), float((c >> 2) & 1));
         vec3 g = b + off;
         int i = int(g.x + g.y * dm.x + g.z * dm.x * dm.y + 0.5);
-        vec3 dv = uGiOrigin + g * uGiSpacing - sp;
+        vec3 dv = uGiOrigin + (g + texelFetch(uGiOff, ivec2(i % kGiTilesRow, i / kGiTilesRow), 0).xyz) * uGiSpacing - sp;
         float dist = length(dv);
         vec3 dir = dv / max(dist, 1e-4);
         vec3 t = mix(1.0 - f, f, off);
         float w = t.x * t.y * t.z;
         float bf = (dot(dir, n) + 1.0) * 0.5;
         w *= bf * bf + 0.2;
-        vec2 m = texture(uGiDepth, gi_uv(i, -dir, size)).rg;
+        vec2 m = texture(uGiDepth, gi_uv(i, -dir, dsize, kGiDepthTile)).rg;
         if (dist > m.x) {   // (behind what the probe sees that way: hidden from it, by Chebyshev)
             float v = abs(m.y - m.x * m.x), d = dist - m.x;
             float ch = v / (v + d * d);
             w *= ch * ch * ch;
         }
-        vec4 e = texture(uGiIrr, gi_uv(i, n, size));
+        vec4 e = texture(uGiIrr, gi_uv(i, n, size, kGiTile));
         w = max(w, 1e-6) * e.a;   // (a probe inside something counts for nothing)
         sum += e.rgb * w;
         ws += w;
@@ -267,7 +270,8 @@ float gi_k() {
 }
 // The light falling on a face facing n at p (linear, scaled as an_probeAmbient's), and the grid's cover there.
 vec4 an_giAmbient(vec3 n, vec3 p) {
-    vec4 g = gi_irradiance(p, n);
+    vec3 v = uGiEye - p;
+    vec4 g = gi_irradiance(p, n, v / max(length(v), 1e-4));
     if (g.a <= 0.0) return vec4(0.0);
     return vec4(g.rgb * gi_k(), g.a);
 }
@@ -387,12 +391,17 @@ vec4 an_shadePbr(Surface s, vec3 p, vec3 ng, vec3 V, float sky) {
     vec3 sunDisplay = uSunOn ? uSunColor : vec3(0.4);
     vec3 ambient = lin(ambientDisplay);
     vec3 sun = lin(ambientDisplay + sunDisplay) - ambient;
-    float sh = dot(ng, uLight) > 0.0 ? an_sunShadow(p, ng) : 1.0;
+    // (a face turned from a light gets none of it, whatever its normal map bends its normal to: the face's own
+    // normal decides, softly over its last few degrees so a rounded thing's edge does not step)
+    float ngl = dot(ng, uLight);
+    float sh = ngl > 0.0 ? an_sunShadow(p, ng) * smoothstep(0.0, 0.08, ngl) : 0.0;
     vec3 color = directLight(sun * sh, uLight, N, V, albedo, F0, metallic, a, specular);
     for (int i = 0; i < uLightCount; ++i) {
         vec3 L;
         vec3 c = lightAt(i, p, L);
-        if (dot(c, c) > 1e-8 && dot(ng, L) > 0.0) c *= an_lightShadow(i, p, ng);
+        float nl = dot(ng, L);
+        if (nl <= 0.0) continue;
+        if (dot(c, c) > 1e-8) c *= an_lightShadow(i, p, ng) * smoothstep(0.0, 0.08, nl);
         color += directLight(c, L, N, V, albedo, F0, metallic, a, specular);
     }
 

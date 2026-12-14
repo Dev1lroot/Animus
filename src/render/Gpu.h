@@ -102,6 +102,14 @@ struct PipelineDesc {
 struct Buffer { uint32_t id = 0; explicit operator bool() const { return id != 0; } };
 struct Texture { uint32_t id = 0; explicit operator bool() const { return id != 0; } bool operator==(const Texture&) const = default; };
 struct Pipeline { uint32_t id = 0; explicit operator bool() const { return id != 0; } };
+struct Accel { uint32_t id = 0; explicit operator bool() const { return id != 0; } };   // a ray-traced mesh or scene
+// A mesh placed in a ray-traced scene: its transform (3 rows of 4: the mesh's points to the scene's), and a number
+// the shader is given with each hit on it (rayQueryGetIntersectionInstanceCustomIndexEXT; 24 bits).
+struct AccelInstance {
+    Accel mesh;
+    float transform[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    uint32_t custom = 0;
+};
 
 struct Pass {
     Texture color;      // none, and no depth: the screen (its own depth with it)
@@ -141,6 +149,15 @@ public:
     virtual void surfaceLost() {}
     virtual Pipeline createPipeline(const PipelineDesc& d, std::string& error) = 0;
     virtual void destroy(Pipeline p) = 0;
+    // ---- hardware ray tracing (Vulkan's ray queries, where the GPU has them; never on OpenGL)
+    // A fragment shader may then declare `layout(binding = n) uniform accelerationStructureEXT name;` (n from 20 up)
+    // and trace through a scene with rayQueryEXT: one of meshes, each built once (createMeshAccel: its triangles, 9
+    // floats each, corners counter-clockwise from the front) and placed (createSceneAccel, built again whenever
+    // anything moves). A build happens before the frame's drawing; one destroyed stays till frames in flight are done.
+    virtual bool rayQueries() const { return false; }
+    virtual Accel createMeshAccel(const float* /*triangles*/, size_t /*count*/) { return {}; }
+    virtual Accel createSceneAccel(const std::vector<AccelInstance>& /*instances*/) { return {}; }
+    virtual void destroy(Accel /*a*/) {}
 
     // ---- a frame
     virtual bool beginFrame(int& width, int& height) = 0;   // the screen's size; false: nothing to draw into (minimised)
@@ -154,6 +171,7 @@ public:
     virtual void uniform(const char* name, const float* v, int floats, int count = 1, int first = 0) = 0;
     virtual void uniformInt(const char* name, int v) = 0;   // int, bool
     virtual void texture(const char* name, Texture t, const Sampler& s = {}) = 0;
+    virtual void accel(const char* /*name*/, Accel /*scene*/) {}   // a scene (createSceneAccel) the shader traces
     virtual void cull(Cull c) = 0;                          // instead of the pipeline's, till it is bound again
     virtual void depthBias(float constant, float slope) = 0;
     // which winding is the front till the next bind (false: counter-clockwise, as pipelines start); a mirroring
@@ -196,6 +214,8 @@ struct VulkanSetup {
         void *instance = nullptr, *physicalDevice = nullptr, *device = nullptr, *queue = nullptr;
         uint32_t queueFamily = 0;
         bool wideLines = false, anisotropy = false;
+        // VK_KHR_acceleration_structure, VK_KHR_ray_query (and bufferDeviceAddress) on: Device::rayQueries
+        bool rayQuery = false;
     };
     Shared shared;   // (device null: a device of our own)
 };
