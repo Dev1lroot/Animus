@@ -140,6 +140,12 @@ public:
     // changes; and one of the sky alone. size: each probe's side in texels (32 .. 512), 0: none (the sky's gradient).
     void setReflections(int size);
     int reflections() const { return probeSize_; }
+    // Global illumination (needs the light probes: their sky's): a grid of probes round the eye tracing rays into the
+    // scene every frame (DDGI), so that shade is lit by what light reaches it, bounced; closed places dark. rays: each
+    // probe's a frame (8 .. 128), 0: none.
+    void setGlobalIllumination(int rays) { giRays_ = rays <= 0 ? 0 : std::clamp(rays, 8, 128); }
+    int globalIllumination() const { return giRays_; }
+    static constexpr int kGiDims[3] = {24, 24, 12};
     // every probe near the last frame's eye taken (a picture drawn once draws until then)
     bool probesSettled() const {
         if (probeSize_ <= 0) return true;
@@ -244,6 +250,9 @@ private:
         std::unordered_map<uint64_t, int> cellChunk;
         double cell = 0;
         std::vector<std::vector<float>> faceTris;
+        const Mesh* source = nullptr;   // (its mesh, as of the frame: albedoOf)
+        mutable std::vector<std::array<float, 3>> faceAlbedo;   // each face's display colour (traced rays find it)
+        mutable uint64_t albedoKey = 0;
         Vec3 bmin, bmax;
         bool bany = false;
         struct MaskPage {
@@ -361,6 +370,20 @@ private:
     void filterProbe(int firstLayer);
     double groundUnder(const Casters& casters, double x, double y, double top) const;
     void setProbeUniforms();
+    // global illumination (setGlobalIllumination)
+    Program giTrace_, giBlend_;
+    int giRays_ = 0, giCur_ = 0, giCell_[3] = {0, 0, 0};
+    bool giActive_ = false, giValid_ = false;
+    double giSpacing_ = 0;
+    Vec3 giOrigin_;
+    uint64_t giFrames_ = 0, giKey_ = 0;
+    int giStill_ = 0;
+    static constexpr int kGiSettle = 90;   // frames alike, after which its light is gathered (no more rays till a change)
+    gpu::Texture giRayTex_, giIrr_[2], giDepth_[2], giNone_;
+    void updateGi(const Casters& all, const Camera& cam, const Vec3& mn, const Vec3& mx);
+    void freeGi();
+    const std::vector<std::array<float, 3>>& albedoOf(const MeshGpu& g);
+    std::unordered_map<const void*, std::array<float, 3>> texAverage_;   // a picture's average colour (by its bytes)
     uint64_t boundsKey_ = 0;   // (render's sceneBounds: the model's, kept while nothing in it changes)
     Vec3 boundsMin_, boundsMax_;
     bool boundsAny_ = false;

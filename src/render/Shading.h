@@ -32,6 +32,8 @@ const char* glslEnvironment();
 const char* glslSurface();
 const char* glslMask();
 const char* glslLights();
+const char* glslProbes();   // light probes (the scene renderer's): an_probeAmbient(), an_probeSpecular()
+const char* glslGi();       // global illumination (after glslProbes): an_giAmbient()
 const char* glslShade();
 const char* glslSky();
 

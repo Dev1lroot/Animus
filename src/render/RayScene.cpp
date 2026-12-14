@@ -58,16 +58,23 @@ void RayScene::build(const std::vector<Vec3>& mn, const std::vector<Vec3>& mx, s
     }
 }
 
-void RayScene::setMesh(const void* key, uint64_t revision, const std::vector<std::vector<float>>& triLists) {
+void RayScene::setMesh(const void* key, uint64_t revision, const std::vector<std::vector<float>>& triLists,
+                       const std::vector<std::array<float, 3>>* colors) {
     Blas& b = blas_[key];
     b.used = true;
     if (b.revision == revision && !b.nodes.empty()) return;
     b.revision = revision;
     std::vector<std::array<Vec3, 3>> tris;
-    for (const auto& list : triLists)
-        for (size_t i = 0; i + 9 <= list.size(); i += 9)
+    std::vector<std::array<float, 3>> cols;
+    for (size_t l = 0; l < triLists.size(); ++l) {
+        const auto& list = triLists[l];
+        const std::array<float, 3> c = colors && l < colors->size() ? (*colors)[l] : std::array<float, 3>{0.6f, 0.6f, 0.6f};
+        for (size_t i = 0; i + 9 <= list.size(); i += 9) {
             tris.push_back({Vec3(list[i], list[i + 1], list[i + 2]), Vec3(list[i + 3], list[i + 4], list[i + 5]),
                             Vec3(list[i + 6], list[i + 7], list[i + 8])});
+            cols.push_back(c);
+        }
+    }
     std::vector<Vec3> mn(tris.size()), mx(tris.size());
     for (size_t i = 0; i < tris.size(); ++i)
         for (int a = 0; a < 3; ++a) {
@@ -77,7 +84,8 @@ void RayScene::setMesh(const void* key, uint64_t revision, const std::vector<std
     std::vector<int> order;
     build(mn, mx, b.nodes, order, 4);
     b.tris.resize(tris.size());
-    for (size_t k = 0; k < order.size(); ++k) b.tris[k] = tris[order[k]];
+    b.colors.resize(tris.size());
+    for (size_t k = 0; k < order.size(); ++k) b.tris[k] = tris[order[k]], b.colors[k] = cols[order[k]];
     if (b.nodes.empty()) b.nodes.push_back({Vec3(), Vec3(), 0, 0}); // nothing to hit
     dirty_ = true;
 }
@@ -110,10 +118,12 @@ void RayScene::pack() {
             nodes_.insert(nodes_.end(), {(float)n.mn.x, (float)n.mn.y, (float)n.mn.z, a, (float)n.mx.x, (float)n.mx.y, (float)n.mx.z,
                                          (float)n.count});
         }
-        for (const auto& t : b.tris) {
+        for (size_t i = 0; i < b.tris.size(); ++i) {
+            const auto& t = b.tris[i];
+            const auto& c = b.colors[i];   // (the face's colour in the spare floats: what a traced ray finds there)
             const Vec3 e1 = t[1] - t[0], e2 = t[2] - t[0];
-            tris_.insert(tris_.end(), {(float)t[0].x, (float)t[0].y, (float)t[0].z, 0.f, (float)e1.x, (float)e1.y, (float)e1.z, 0.f,
-                                       (float)e2.x, (float)e2.y, (float)e2.z, 0.f});
+            tris_.insert(tris_.end(), {(float)t[0].x, (float)t[0].y, (float)t[0].z, c[0], (float)e1.x, (float)e1.y, (float)e1.z, c[1],
+                                       (float)e2.x, (float)e2.y, (float)e2.z, c[2]});
         }
         nodeBase += (int)b.nodes.size();
         triBase += (int)b.tris.size();

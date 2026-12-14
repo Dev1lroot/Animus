@@ -30,7 +30,9 @@ class RayScene {
 public:
     // Triangles of one mesh in its own coordinates (9 floats per triangle).
     // key identifies the mesh, revision its contents: unchanged ones are kept.
-    void setMesh(const void* key, uint64_t revision, const std::vector<std::vector<float>>& triLists);
+    // colors: each list's (a face's) display colour, kept with its triangles (rtTrace's); none: grey
+    void setMesh(const void* key, uint64_t revision, const std::vector<std::vector<float>>& triLists,
+                 const std::vector<std::array<float, 3>>* colors = nullptr);
     // Forgets meshes not set since the last call (call once per frame after the setMesh calls).
     void endMeshes();
     // The placed meshes of this frame.
@@ -58,6 +60,7 @@ private:
         uint64_t revision = 0;
         std::vector<Node> nodes;
         std::vector<std::array<Vec3, 3>> tris;
+        std::vector<std::array<float, 3>> colors;
         bool used = true;
         int nodeOffset = 0, triOffset = 0;
     };

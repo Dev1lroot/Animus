@@ -451,6 +451,77 @@ static void testBleed() {
     CHECK(px[size_t(1) * 4 + 3] == 0);                    // (what doesn't, still see-through)
 }
 
+
+// Global illumination (setGlobalIllumination): inside a sealed room with thick walls the floor goes dark (no light
+// comes in); with its roof taken off it is lit by the sky again, less than out in the open.
+static void addQuad(Mesh& m, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& e, Id mat) {
+    Id v[4] = {m.addVertexRaw(a), m.addVertexRaw(b), m.addVertexRaw(c), m.addVertexRaw(e)};
+    std::vector<Id> loop(v, v + 4);
+    for (int i = 0; i < 4; ++i) m.addEdgeRaw(loop[i], loop[(i + 1) % 4]);
+    const Id f = m.addFaceRaw(loop, {}, (b - a).cross(c - a).normalized());
+    if (f != kNone) m.faces[f].front.material = mat;
+}
+// a box's six faces, facing out (or in)
+static void addBox(Mesh& m, const Vec3& lo, const Vec3& hi, bool inward, bool roof, Id mat) {
+    const Vec3 c[8] = {{lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {hi.x, hi.y, lo.z}, {lo.x, hi.y, lo.z},
+                       {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z}, {hi.x, hi.y, hi.z}, {lo.x, hi.y, hi.z}};
+    const int q[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
+    for (int k = 0; k < 6; ++k) {
+        if (k == 1 && !roof) continue;
+        if (inward) addQuad(m, c[q[k][3]], c[q[k][2]], c[q[k][1]], c[q[k][0]], mat);
+        else addQuad(m, c[q[k][0]], c[q[k][1]], c[q[k][2]], c[q[k][3]], mat);
+    }
+}
+static void runGi(Device& d) {
+    auto floorOf = [&](bool roof, bool gi, bool inside) {
+        Document doc;
+        Material white;
+        white.color = Color::rgb8(200, 200, 200);
+        doc.state.materials.push_back(white);
+        Mesh& m = doc.state.mesh;
+        addQuad(m, {-10, -10, 0}, {10, -10, 0}, {10, 10, 0}, {-10, 10, 0}, 0);
+        addBox(m, {-3, -3, 0.01}, {3, 3, 3.2}, false, roof, 0);    // (the walls' outsides)
+        addBox(m, {-2.8, -2.8, 0.02}, {2.8, 2.8, 3.0}, true, roof, 0);   // (and insides)
+        m.touch();
+        doc.style.showAxes = doc.style.showObjects = false;
+        doc.style.shadows = true;
+        doc.style.sunAltitude = 50;
+        SceneRenderer r(d, nullptr);
+        if (!r.initialize()) return -1;
+        r.setReflections(32);
+        r.setGlobalIllumination(gi ? 32 : 0);
+        TextureDesc td;
+        td.width = td.height = 64, td.target = true;
+        SceneRenderer::Target t;
+        t.color = d.createTexture(td);
+        td.format = Format::Depth32F;
+        t.depth = d.createTexture(td);
+        Camera cam;
+        cam.setViewport(64, 64);
+        cam.eye = inside ? Vec3(-2, -2, 1.6) : Vec3(-8, -8, 1.6);
+        cam.target = inside ? Vec3(0.5, 0.5, 0.0) : Vec3(-5.5, -5.5, 0.0);
+        cam.setSceneRadius(Vec3(0, 0, 1), 10);
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        for (int i = 0; i < 160; ++i) r.render(doc, cam, Preview(), 1.0, t);
+        d.finish();
+        int g = -1;
+        if (d.readPixels(t.color, rgba, w, h) && w == 64) {
+            const uint8_t* q = px(rgba, 64, 32, 32);
+            g = (q[0] + q[1] + q[2]) / 3;
+        }
+        d.destroy(t.color), d.destroy(t.depth);
+        r.cleanup();
+        return g;
+    };
+    const int sealedNoGi = floorOf(true, false, true), sealed = floorOf(true, true, true), open = floorOf(false, true, true),
+              outside = floorOf(true, true, false);
+    std::printf("the floor: sealed room without GI %d, with %d; roofless %d; outside %d\n", sealedNoGi, sealed, open, outside);
+    CHECK(sealed >= 0 && sealed < 25);              // (no light comes in: dark)
+    CHECK(sealedNoGi > sealed + 30);                // (without it, lit by the sky through the walls)
+    CHECK(open > sealed + 30 && open <= outside + 10);   // (a way in: lit, as much as comes in)
+}
+
 int main() {
     testBleed();
     int ran = 0;
@@ -468,6 +539,7 @@ int main() {
         if (software && d->description().find("llvmpipe") == std::string::npos && ran) continue;   // (the same GPU again)
         run(*d);
         runScene(*d);
+        runGi(*d);
         ++ran;
         if (!software) {   // another device on this one's Vulkan device (a host's, as Spatia's): the same pictures
             VulkanSetup sh;
@@ -494,7 +566,7 @@ int main() {
 #if defined(__linux__)
     {
         std::string err;
-        if (auto d = openGLHeadless(err)) run(*d), runScene(*d);
+        if (auto d = openGLHeadless(err)) run(*d), runScene(*d), runGi(*d);
         else std::printf("OpenGL: %s\n", err.c_str());
     }
 #endif

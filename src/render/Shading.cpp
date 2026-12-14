@@ -139,6 +139,141 @@ uniform vec3 uEnvSky; uniform vec3 uEnvHorizon; uniform vec3 uEnvGround;
 )";
 }
 
+const char* glslProbes() {
+    return R"(
+// Light probes (Source's cubemaps): the surroundings seen from a point, every direction folded into a square
+// (octahedral), each kept as kProbeLevels layers of uProbes: reflections at roughness 0, 0.2 .. 1, then the light
+// falling on a face (diffuse). Layer 0's: the sky alone; a probe for each square of the level near the eye after it
+// (uProbePos: where it was taken, w its first layer; uProbeMin, uProbeMax: the box it serves, reflections corrected
+// to it). Only the scene renderer's shaders have them (its faces: AN_PROBES).
+vec2 an_octEncode(vec3 v) {
+    v /= abs(v.x) + abs(v.y) + abs(v.z);
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return v.xy * 0.5 + 0.5;
+}
+vec3 an_octDecode(vec2 uv) {
+    vec2 e = uv * 2.0 - 1.0;
+    vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+}
+const int kProbeLevels = 7;
+uniform bool uProbesOn;
+uniform sampler2DArray uProbes;
+uniform int uProbeCount;
+uniform vec4 uProbePos[16]; uniform vec4 uProbeMin[16]; uniform vec4 uProbeMax[16];
+// the probe serving p: its first layer, where it was taken and its box (none: the sky's, layer 0)
+float an_probeAt(vec3 p, out vec3 at, out vec3 bmin, out vec3 bmax) {
+    for (int i = 0; i < uProbeCount; ++i)
+        if (all(greaterThanEqual(p, uProbeMin[i].xyz)) && all(lessThanEqual(p, uProbeMax[i].xyz))) {
+            at = uProbePos[i].xyz, bmin = uProbeMin[i].xyz, bmax = uProbeMax[i].xyz;
+            return uProbePos[i].w;
+        }
+    return 0.0;
+}
+vec3 an_probeRead(float layer, vec3 d) { return texture(uProbes, vec3(an_octEncode(d), layer)).rgb; }
+// The light falling on a face facing n at p (linear), scaled so that the sky's on a face looking up is the style's
+// sky ambient (the probes keep the level's brightness, the style its strength); sky: the baked sky light (the sky's
+// probe only: a probe of its own already sees what shades p).
+vec3 an_probeAmbient(vec3 n, vec3 p, float sky) {
+    vec3 at, bmin, bmax;
+    float base = an_probeAt(p, at, bmin, bmax);
+    vec3 up = an_probeRead(float(kProbeLevels - 1), vec3(0.0, 0.0, 1.0));
+    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    float k = dot(pow(max(uSkyAmbient, vec3(0.0)), vec3(2.2)), lum) / max(dot(up, lum), 1e-4);
+    return an_probeRead(base + float(kProbeLevels - 1), n) * k * (base > 0.5 ? 1.0 : sky);
+}
+// What a face of this roughness reflects along R at p (linear): from the box the probe serves, as if R met its walls.
+vec3 an_probeSpecular(vec3 R, vec3 p, float roughness, float sky) {
+    vec3 at, bmin, bmax;
+    float base = an_probeAt(p, at, bmin, bmax);
+    vec3 d = R;
+    if (base > 0.5) {
+        vec3 far = max((bmax - p) / R, (bmin - p) / R);
+        d = p + R * min(min(far.x, far.y), far.z) - at;
+    }
+    float l = clamp(roughness, 0.0, 1.0) * 5.0, l0 = floor(l);
+    vec3 c = mix(an_probeRead(base + l0, d), an_probeRead(base + min(l0 + 1.0, 5.0), d), l - l0);
+    return c * (base > 0.5 ? 1.0 : sky);
+}
+)";
+}
+
+const char* glslGi() {
+    return R"(
+// Global illumination (DDGI): a grid of probes round the eye, uGiDims of them uGiSpacing apart from uGiOrigin, each
+// tracing rays into the scene every frame (the sun, the lamps, the light bounced there, the sky where they miss), its
+// light kept for every direction (6 x 6 texels, octahedral, in uGiIrr) and how far it sees (uGiDepth: the mean and the
+// mean square of the distance), so that light does not leak through walls. A closed room's goes to black; one with a
+// way in, as much as comes in. Raw light, as the sky's probe holds it (an_giAmbient scales it as an_probeAmbient does).
+uniform bool uGiOn;
+uniform sampler2D uGiIrr, uGiDepth;
+uniform vec3 uGiOrigin; uniform float uGiSpacing; uniform vec3 uGiDims;
+const int kGiTile = 6, kGiTilesRow = 128;
+vec2 gi_oct(vec3 v) {
+    v /= abs(v.x) + abs(v.y) + abs(v.z);
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return v.xy * 0.5 + 0.5;
+}
+vec2 gi_uv(int i, vec3 dir, vec2 size) {
+    vec2 tile = vec2(float(i % kGiTilesRow), float(i / kGiTilesRow)) * float(kGiTile);
+    return (tile + clamp(gi_oct(dir) * float(kGiTile), vec2(0.5), vec2(float(kGiTile) - 0.5))) / size;
+}
+vec3 gi_probePos(int i) {
+    ivec3 dm = ivec3(uGiDims + 0.5);
+    return uGiOrigin + vec3(float(i % dm.x), float((i / dm.x) % dm.y), float(i / (dm.x * dm.y))) * uGiSpacing;
+}
+// The light falling on a face facing n at p (raw), and how much the grid covers p (0 outside it, fading at its edge).
+vec4 gi_irradiance(vec3 p, vec3 n) {
+    if (!uGiOn) return vec4(0.0);
+    vec3 sp = p + n * (0.25 * uGiSpacing);
+    vec3 q = (sp - uGiOrigin) / uGiSpacing, dm = uGiDims;
+    vec3 edge = min(q, dm - 1.0 - q);
+    float cover = clamp(min(min(edge.x, edge.y), edge.z), 0.0, 1.0);
+    if (cover <= 0.0) return vec4(0.0);
+    vec3 b = floor(min(q, dm - 1.001)), f = q - b;
+    vec2 size = vec2(textureSize(uGiIrr, 0));
+    vec3 sum = vec3(0.0);
+    float ws = 0.0;
+    for (int c = 0; c < 8; ++c) {
+        vec3 off = vec3(float(c & 1), float((c >> 1) & 1), float((c >> 2) & 1));
+        vec3 g = b + off;
+        int i = int(g.x + g.y * dm.x + g.z * dm.x * dm.y + 0.5);
+        vec3 dv = uGiOrigin + g * uGiSpacing - sp;
+        float dist = length(dv);
+        vec3 dir = dv / max(dist, 1e-4);
+        vec3 t = mix(1.0 - f, f, off);
+        float w = t.x * t.y * t.z;
+        float bf = (dot(dir, n) + 1.0) * 0.5;
+        w *= bf * bf + 0.2;
+        vec2 m = texture(uGiDepth, gi_uv(i, -dir, size)).rg;
+        if (dist > m.x) {   // (behind what the probe sees that way: hidden from it, by Chebyshev)
+            float v = abs(m.y - m.x * m.x), d = dist - m.x;
+            float ch = v / (v + d * d);
+            w *= ch * ch * ch;
+        }
+        vec4 e = texture(uGiIrr, gi_uv(i, n, size));
+        w = max(w, 1e-6) * e.a;   // (a probe inside something counts for nothing)
+        sum += e.rgb * w;
+        ws += w;
+    }
+    return vec4(ws > 1e-7 ? sum / ws : vec3(0.0), cover);
+}
+// Raw light (the sky's probe's) to the style's: the sky's on a face looking up is its sky ambient.
+float gi_k() {
+    vec3 up = an_probeRead(float(kProbeLevels - 1), vec3(0.0, 0.0, 1.0));
+    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    return dot(pow(max(uSkyAmbient, vec3(0.0)), vec3(2.2)), lum) / max(dot(up, lum), 1e-4);
+}
+// The light falling on a face facing n at p (linear, scaled as an_probeAmbient's), and the grid's cover there.
+vec4 an_giAmbient(vec3 n, vec3 p) {
+    vec4 g = gi_irradiance(p, n);
+    if (g.a <= 0.0) return vec4(0.0);
+    return vec4(g.rgb * gi_k(), g.a);
+}
+)";
+}
+
 const char* glslShade() {
     return R"(
 uniform float uLayerDensity;  // the built-in grass: strands a texture tile across
@@ -182,63 +317,6 @@ void srf_finish(inout Surface s, vec3 tint, vec3 ng) {
     }
 }
 
-// Light probes (Source's cubemaps): the surroundings seen from a point, every direction folded into a square
-// (octahedral), each kept as kProbeLevels layers of uProbes: reflections at roughness 0, 0.2 .. 1, then the light
-// falling on a face (diffuse). Layer 0's: the sky alone; a probe for each square of the level near the eye after it
-// (uProbePos: where it was taken, w its first layer; uProbeMin, uProbeMax: the box it serves, reflections corrected
-// to it). Only the scene renderer's faces have them (AN_PROBES).
-vec2 an_octEncode(vec3 v) {
-    v /= abs(v.x) + abs(v.y) + abs(v.z);
-    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
-    return v.xy * 0.5 + 0.5;
-}
-vec3 an_octDecode(vec2 uv) {
-    vec2 e = uv * 2.0 - 1.0;
-    vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));
-    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
-    return normalize(v);
-}
-#ifdef AN_PROBES
-const int kProbeLevels = 7;
-uniform bool uProbesOn;
-uniform sampler2DArray uProbes;
-uniform int uProbeCount;
-uniform vec4 uProbePos[16]; uniform vec4 uProbeMin[16]; uniform vec4 uProbeMax[16];
-// the probe serving p: its first layer, where it was taken and its box (none: the sky's, layer 0)
-float an_probeAt(vec3 p, out vec3 at, out vec3 bmin, out vec3 bmax) {
-    for (int i = 0; i < uProbeCount; ++i)
-        if (all(greaterThanEqual(p, uProbeMin[i].xyz)) && all(lessThanEqual(p, uProbeMax[i].xyz))) {
-            at = uProbePos[i].xyz, bmin = uProbeMin[i].xyz, bmax = uProbeMax[i].xyz;
-            return uProbePos[i].w;
-        }
-    return 0.0;
-}
-vec3 an_probeRead(float layer, vec3 d) { return texture(uProbes, vec3(an_octEncode(d), layer)).rgb; }
-// The light falling on a face facing n at p (linear), scaled so that the sky's on a face looking up is the style's
-// sky ambient (the probes keep the level's brightness, the style its strength); sky: the baked sky light (the sky's
-// probe only: a probe of its own already sees what shades p).
-vec3 an_probeAmbient(vec3 n, vec3 p, float sky) {
-    vec3 at, bmin, bmax;
-    float base = an_probeAt(p, at, bmin, bmax);
-    vec3 up = an_probeRead(float(kProbeLevels - 1), vec3(0.0, 0.0, 1.0));
-    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
-    float k = dot(lin(uSkyAmbient), lum) / max(dot(up, lum), 1e-4);
-    return an_probeRead(base + float(kProbeLevels - 1), n) * k * (base > 0.5 ? 1.0 : sky);
-}
-// What a face of this roughness reflects along R at p (linear): from the box the probe serves, as if R met its walls.
-vec3 an_probeSpecular(vec3 R, vec3 p, float roughness, float sky) {
-    vec3 at, bmin, bmax;
-    float base = an_probeAt(p, at, bmin, bmax);
-    vec3 d = R;
-    if (base > 0.5) {
-        vec3 far = max((bmax - p) / R, (bmin - p) / R);
-        d = p + R * min(min(far.x, far.y), far.z) - at;
-    }
-    float l = clamp(roughness, 0.0, 1.0) * 5.0, l0 = floor(l);
-    vec3 c = mix(an_probeRead(base + l0, d), an_probeRead(base + min(l0 + 1.0, 5.0), d), l - l0);
-    return c * (base > 0.5 ? 1.0 : sky);
-}
-#endif
 
 // The plain look (a material with no maps, shader nor surface of its own): its display colour lit by the sky above,
 // the ground's bounce, the sun and the lights. sky: how much of the sky reaches p (baked shadows), 1 all of it.
@@ -254,7 +332,11 @@ vec3 an_plainLit(vec3 base, vec3 n, vec3 p, float sky) {
     if (uSunOn) {
         vec3 lit = mix(uGroundAmbient, uSkyAmbient, n.z * 0.5 + 0.5) * sky;
 #ifdef AN_PROBES
-        if (uProbesOn) lit = unlin(an_probeAmbient(n, p, sky));
+        if (uProbesOn) {
+            vec3 a = an_probeAmbient(n, p, sky);
+            vec4 g = an_giAmbient(n, p);   // (traced: the dark of closed places)
+            lit = unlin(mix(a, g.rgb, g.a));
+        }
 #endif
         float sh = diff > 0.0 ? an_sunShadow(p, n) : 1.0;
         lit += uSunColor * diff * sh + extra;
@@ -323,6 +405,12 @@ vec4 an_shadePbr(Surface s, vec3 p, vec3 ng, vec3 V, float sky) {
     if (uProbesOn && uSunOn) {
         ambient = an_probeAmbient(N, p, sky);
         env = an_probeSpecular(R, p, roughness, sky);
+        vec4 g = an_giAmbient(N, p);
+        if (g.a > 0.0) {   // (traced light: where little comes, little is reflected either)
+            const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+            env *= mix(1.0, clamp(dot(g.rgb, lum) / max(dot(ambient, lum), 1e-4), 0.0, 1.0), g.a);
+            ambient = mix(ambient, g.rgb, g.a);
+        }
         sky = 1.0;   // (in the probes' light already)
     }
 #endif

@@ -235,6 +235,72 @@ bool rtOccluded(vec3 o, vec3 d, float tmax) {
     }
     return false;
 }
+// The nearest thing a ray meets (d unit length): its distance (-1: nothing within tmax), its face's normal (as it
+// faces, either way) and colour (display; the ray scene keeps a face's in its triangles' spare floats).
+float rtTrace(vec3 o, vec3 d, float tmax, out vec3 nOut, out vec3 colorOut) {
+    vec3 inv = rtInv(d);
+    float best = tmax;
+    int bestTri = -1, bestInst = -1;
+    int stack[24];
+    int sp = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        int n = stack[--sp];
+        vec4 a = rtFetch(uRtScene, 2 * n), b = rtFetch(uRtScene, 2 * n + 1);
+        if (!rtBox(o, inv, a.xyz, b.xyz, best)) continue;
+        int count = int(b.w + 0.5), idx = int(a.w + 0.5);
+        if (count > 0) {
+            for (int i = 0; i < count; ++i) {
+                int k = uRtInstBase + 4 * (idx + i);
+                vec4 r0 = rtFetch(uRtScene, k), r1 = rtFetch(uRtScene, k + 1), r2 = rtFetch(uRtScene, k + 2);
+                int root = int(rtFetch(uRtScene, k + 3).x + 0.5);
+                vec3 lo = vec3(dot(r0.xyz, o) + r0.w, dot(r1.xyz, o) + r1.w, dot(r2.xyz, o) + r2.w);
+                vec3 ld = vec3(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d));
+                vec3 linv = rtInv(ld);
+                int st[32];
+                int sq = 0;
+                st[sq++] = root;
+                while (sq > 0) {
+                    int m = st[--sq];
+                    vec4 na = rtFetch(uRtNodes, 2 * m), nb = rtFetch(uRtNodes, 2 * m + 1);
+                    if (!rtBox(lo, linv, na.xyz, nb.xyz, best)) continue;
+                    int c = int(nb.w + 0.5), first = int(na.w + 0.5);
+                    if (c > 0) {
+                        for (int j = 0; j < c; ++j) {
+                            int t = 3 * (first + j);
+                            vec3 v0 = rtFetch(uRtTris, t).xyz, e1 = rtFetch(uRtTris, t + 1).xyz, e2 = rtFetch(uRtTris, t + 2).xyz;
+                            vec3 pv = cross(ld, e2);
+                            float det = dot(e1, pv);
+                            if (abs(det) < 1e-14) continue;
+                            float id = 1.0 / det;
+                            vec3 sv = lo - v0;
+                            float u = dot(sv, pv) * id;
+                            if (u < 0.0 || u > 1.0) continue;
+                            vec3 q = cross(sv, e1);
+                            float v = dot(ld, q) * id;
+                            if (v < 0.0 || u + v > 1.0) continue;
+                            float th = dot(e2, q) * id;
+                            if (th > uRtEps * 0.25 && th < best) best = th, bestTri = t, bestInst = k;
+                        }
+                    } else if (sq < 30) {
+                        st[sq++] = first;
+                        st[sq++] = first + 1;
+                    }
+                }
+            }
+        } else if (sp < 22) {
+            stack[sp++] = idx;
+            stack[sp++] = idx + 1;
+        }
+    }
+    if (bestTri < 0) return -1.0;
+    vec4 t0 = rtFetch(uRtTris, bestTri), t1 = rtFetch(uRtTris, bestTri + 1), t2 = rtFetch(uRtTris, bestTri + 2);
+    vec3 nl = cross(t1.xyz, t2.xyz);
+    vec4 r0 = rtFetch(uRtScene, bestInst), r1 = rtFetch(uRtScene, bestInst + 1), r2 = rtFetch(uRtScene, bestInst + 2);
+    nOut = normalize(r0.xyz * nl.x + r1.xyz * nl.y + r2.xyz * nl.z);   // (a normal: by the inverse's transpose)
+    colorOut = vec3(t0.w, t1.w, t2.w);
+    return best;
+}
 // Soft sun shadow: rays spread over the sun's disc.
 float rtSun(vec3 p, vec3 n) {
     vec3 o = p + n * uRtEps;
@@ -314,6 +380,8 @@ std::string litHead() {
     s += kLightShadowsGlsl;
     s += shading::glslSurface();
     s += shading::glslMask();
+    s += shading::glslProbes();
+    s += shading::glslGi();
     s += kMaskInGlsl;
     return s;
 }
@@ -699,6 +767,102 @@ void main() {
 }
 )";
 
+// Global illumination: a ray's direction (each probe's uGiRays of them, spread evenly, turned anew each frame).
+const char* kGiRayGlsl = R"(
+uniform int uGiRays;
+uniform mat4 uRayRot;
+vec3 giRayDir(int i, int n) {
+    float phi = 2.39996323 * float(i), z = 1.0 - (2.0 * float(i) + 1.0) / float(n), r = sqrt(max(1.0 - z * z, 0.0));
+    return mat3(uRayRot) * vec3(r * cos(phi), r * sin(phi), z);
+}
+)";
+
+// A probe's rays (a texel each: x the ray, y the probe): what each meets, lit (raw: the sky's probe's units), and how
+// far (negative: the back of something, the probe inside it).
+const char* kGiTraceMain = R"(
+in vec2 vUv;
+uniform vec3 uTraceOrigin; uniform float uTraceSpacing;
+out vec4 fragColor;
+void main() {
+    int ray = int(gl_FragCoord.x), probe = int(gl_FragCoord.y);
+    ivec3 dm = ivec3(uGiDims + 0.5);
+    vec3 o = uTraceOrigin + vec3(float(probe % dm.x), float((probe / dm.x) % dm.y), float(probe / (dm.x * dm.y))) * uTraceSpacing;
+    vec3 d = giRayDir(ray, uGiRays);
+    vec3 n, col;
+    float t = rtTrace(o, d, 1e5, n, col);
+    if (t < 0.0) {
+        fragColor = vec4(pow(max(an_skyColor(d), vec3(0.0)), vec3(2.2)), 1e4);
+        return;
+    }
+    if (dot(n, d) > 0.0) {
+        fragColor = vec4(0.0, 0.0, 0.0, -t);
+        return;
+    }
+    vec3 p = o + d * t, ps = p + n * (uRtEps * 4.0);
+    vec3 L = vec3(0.0);
+    if (uSunOn && dot(n, uLight) > 0.0 && !rtOccluded(ps, uLight, 1e7))
+        L += pow(max(uSunColor, vec3(0.0)), vec3(2.2)) * dot(n, uLight);
+    for (int i = 0; i < uLightCount; ++i) {
+        vec3 Ld;
+        vec3 c = lightAt(i, p, Ld);
+        float nl = dot(n, Ld);
+        if (nl > 0.0 && dot(c, c) > 1e-8 && !rtOccluded(ps, Ld, length(uLightPos[i] - p))) L += c * nl;
+    }
+    L /= gi_k();   // (direct light as the sky's probe counts it: an_giAmbient scales it back)
+    L += gi_irradiance(p, n).rgb;   // (what is bounced there already: more bounces each frame)
+    fragColor = vec4(pow(max(col, vec3(0.0)), vec3(2.2)) * L, t);
+}
+)";
+
+// A probe's tile from its rays: uMode 0 the light from each direction (cosine), 1 the distance (its mean and mean
+// square, a narrow lobe); with what it held (where it was: uShift probes along) by uHyst.
+const char* kGiBlendMain = R"(
+in vec2 vUv;
+uniform sampler2D uRays, uPrev;
+uniform int uMode;
+uniform vec3 uShift; uniform vec3 uGiDims;
+uniform float uHyst, uMaxDist;
+out vec4 fragColor;
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy), tile = px / 6;
+    int i = tile.x + tile.y * 128;
+    ivec3 dm = ivec3(uGiDims + 0.5);
+    if (i >= dm.x * dm.y * dm.z) { fragColor = vec4(0.0); return; }
+    ivec2 cell = px - tile * 6;
+    vec3 dir = oct_decode((vec2(cell) + 0.5) / 6.0);
+    vec3 sum = vec3(0.0);
+    float ws = 0.0;
+    for (int r = 0; r < uGiRays; ++r) {
+        vec4 ray = texelFetch(uRays, ivec2(r, i), 0);
+        float c = max(dot(dir, giRayDir(r, uGiRays)), 0.0);
+        if (uMode == 0) {
+            sum += ray.rgb * c;
+            ws += c;
+        } else {
+            float w = pow(c, 20.0), dist = min(abs(ray.a), uMaxDist);
+            sum += vec3(dist, dist * dist, 0.0) * w;
+            ws += w;
+        }
+    }
+    vec3 est = ws > 1e-4 ? sum / ws : vec3(0.0);
+    // (a probe whose rays meet the backs of faces is inside something: it stops counting, alpha 0)
+    float back = 0.0;
+    if (uMode == 0)
+        for (int r = 0; r < uGiRays; ++r) back += texelFetch(uRays, ivec2(r, i), 0).a < 0.0 ? 1.0 : 0.0;
+    float alive = back > 0.2 * float(uGiRays) ? 0.0 : 1.0;
+    ivec3 g = ivec3(i % dm.x, (i / dm.x) % dm.y, i / (dm.x * dm.y)), pg = g + ivec3(uShift);
+    float h = uHyst;
+    vec4 now = vec4(est, alive), prev = now;
+    if (h > 0.0 && all(greaterThanEqual(pg, ivec3(0))) && all(lessThan(pg, dm))) {
+        int pi = pg.x + pg.y * dm.x + pg.z * dm.x * dm.y;
+        prev = texelFetch(uPrev, ivec2(pi % 128, pi / 128) * 6 + cell, 0);
+    } else {
+        h = 0.0;
+    }
+    fragColor = mix(now, prev, h);
+}
+)";
+
 const char* kFlatVS = R"(
 in vec3 aPos;
 uniform mat4 uMVP;
@@ -1006,6 +1170,11 @@ bool SceneRenderer::initialize(std::string* log) {
                  Layout::Screen, {}};
     probePack_ = {kScreenVS, std::string(kOctGlsl) + kProbePackMain, Layout::Screen, {}};
     probeFilter_ = {kScreenVS, std::string(kOctGlsl) + kProbeFilterMain, Layout::Screen, {}};
+    giTrace_ = {kScreenVS,
+                std::string(shading::glslEnvironment()) + kShadowGlsl + shading::glslLights() + shading::glslSky() +
+                    shading::glslProbes() + shading::glslGi() + kGiRayGlsl + kGiTraceMain,
+                Layout::Screen, {}};
+    giBlend_ = {kScreenVS, std::string(kOctGlsl) + kGiRayGlsl + kGiBlendMain, Layout::Screen, {}};
     // each built once now, so that a shader that does not build is told at once
     bool ok = true;
     auto check = [&](Program& p, const State& s, const char* what) {
@@ -1053,6 +1222,8 @@ bool SceneRenderer::initialize(std::string* log) {
     nd.layers = 1;
     nd.format = Format::RGBA16F;
     probeNone_ = dev_.createTexture(nd, zero);
+    nd.layers = 0;
+    giNone_ = dev_.createTexture(nd, zero);
     clock_ = std::chrono::steady_clock::now();
     initialized_ = shadowTex_ && screenTri_;
     if (!initialized_ && log) *log += "the shadow map could not be made\n";
@@ -1067,9 +1238,12 @@ void SceneRenderer::cleanup() {
     for (auto& [d, g] : defs_) freeMesh(g);
     defs_.clear();
     for (Program* p : {&face_, &faceMask_, &line_, &sky_, &flat_, &depth_, &ao_, &aoBlend_, &volume_, &overlay_, &probeSky_,
-                       &probePack_, &probeFilter_})
+                       &probePack_, &probeFilter_, &giTrace_, &giBlend_})
         freeProgram(*p);
     freeProbes();
+    freeGi();
+    if (giNone_) dev_.destroy(giNone_);
+    giNone_ = {};
     if (probeNone_) dev_.destroy(probeNone_);
     probeNone_ = {};
     if (overlayTex_) dev_.destroy(overlayTex_);
@@ -1450,6 +1624,7 @@ SceneRenderer::MeshGpu& SceneRenderer::meshGpu(const Document& doc, Id def) {
     MeshGpu& g = def == kNone ? top_ : defs_[def];
     const Mesh& m = def == kNone ? doc.state.mesh : doc.state.defs[def].mesh;
     const uint64_t hk = heatKey(doc, def);
+    g.source = &m;
     if (g.revision != m.revision || g.matRevision != doc.materialsRevision || g.heatKey != hk) {
         std::pair<Vec3, Vec3> box;
         const bool local = g.matRevision == doc.materialsRevision && g.heatKey == hk && !g.chunks.empty() &&
@@ -2118,6 +2293,154 @@ void SceneRenderer::setFrameUniforms() {
     setProbeUniforms();
 }
 
+
+// ---- Global illumination -----------------------------------------------------------------------------------------
+
+void SceneRenderer::freeGi() {
+    for (gpu::Texture* t : {&giRayTex_, &giIrr_[0], &giIrr_[1], &giDepth_[0], &giDepth_[1]}) {
+        if (*t) dev_.destroy(*t);
+        *t = {};
+    }
+    giActive_ = giValid_ = false;
+}
+
+const std::vector<std::array<float, 3>>& SceneRenderer::albedoOf(const MeshGpu& g) {
+    const uint64_t key = g.revision * 1000003ull ^ g.matRevision;
+    if (g.albedoKey == key && g.faceAlbedo.size() == g.faceTris.size()) return g.faceAlbedo;
+    g.albedoKey = key;
+    g.faceAlbedo.assign(g.faceTris.size(), {0.6f, 0.6f, 0.6f});
+    if (!g.source || !frameDoc_) return g.faceAlbedo;
+    const Mesh& m = *g.source;
+    const auto& mats = frameDoc_->state.materials;
+    for (size_t f = 0; f < std::min(m.faces.size(), g.faceTris.size()); ++f) {
+        const Face& F = m.faces[f];
+        if (!F.alive) continue;
+        Id mi = F.front.material != kNone ? F.front.material : F.back.material;
+        if (mi < 0 || mi >= (Id)mats.size()) continue;
+        const Material& mt = mats[size_t(mi)];
+        std::array<float, 3> c{(float)mt.color.r, (float)mt.color.g, (float)mt.color.b};
+        if (mt.hasTexture() && decode_) {   // (its picture's average colour, as much as the picture shows)
+            const void* k = mt.texture.data.get();
+            auto it = texAverage_.find(k);
+            if (it == texAverage_.end()) {
+                std::array<float, 3> a{c[0], c[1], c[2]};
+                std::vector<uint8_t> rgba;
+                int w = 0, h = 0;
+                if (decode_(mt.texture, 16, rgba, w, h) && w > 0 && h > 0 && rgba.size() >= size_t(w) * h * 4) {
+                    double sum[3] = {0, 0, 0}, n = 0;
+                    for (size_t i = 0; i + 3 < rgba.size(); i += 4)
+                        if (rgba[i + 3] > 16) sum[0] += rgba[i], sum[1] += rgba[i + 1], sum[2] += rgba[i + 2], n += 1;
+                    if (n > 0) a = {float(sum[0] / n / 255), float(sum[1] / n / 255), float(sum[2] / n / 255)};
+                }
+                it = texAverage_.emplace(k, a).first;
+            }
+            const float s = std::clamp(mt.baseStrength, 0.0f, 1.0f);
+            for (int j = 0; j < 3; ++j) c[size_t(j)] = c[size_t(j)] * (1 - s) + it->second[size_t(j)] * s;
+        }
+        g.faceAlbedo[f] = c;
+    }
+    return g.faceAlbedo;
+}
+
+void SceneRenderer::updateGi(const Casters& all, const Camera& cam, const Vec3& mn, const Vec3& mx) {
+    if (!skyProbeReady_) return;   // (its sky: the probes')
+    const int count = kGiDims[0] * kGiDims[1] * kGiDims[2];
+    auto target = [&](gpu::Texture& t, int w, int h) {
+        if (t && dev_.describe(t).width == w && dev_.describe(t).height == h) return true;
+        if (t) dev_.destroy(t);
+        gpu::TextureDesc d;
+        d.width = w, d.height = h;
+        d.format = Format::RGBA16F;
+        d.target = true;
+        t = dev_.createTexture(d);
+        giValid_ = false;
+        return (bool)t;
+    };
+    const int aw = 128 * 6, ah = ((count + 127) / 128) * 6;
+    if (!target(giRayTex_, giRays_, count) || !target(giIrr_[0], aw, ah) || !target(giIrr_[1], aw, ah) || !target(giDepth_[0], aw, ah) ||
+        !target(giDepth_[1], aw, ah)) {
+        freeGi();
+        giRays_ = 0;
+        return;
+    }
+    if (!rtOn_) uploadRayScene(all);   // (the cinematic look's, else made here)
+    if (rayScene_.empty()) {
+        giActive_ = false;
+        return;
+    }
+    // the grid: probes this far apart (a small model's nearer), round the eye (a third of it below)
+    const Vec3 ext = mx - mn;
+    const double spacing = std::clamp(std::round(std::max({ext.x, ext.y, ext.z}) / kGiDims[0] * 4.0) / 4.0, 0.5, 2.0);
+    int cell[3];
+    const int below[3] = {kGiDims[0] / 2, kGiDims[1] / 2, kGiDims[2] / 3};
+    for (int a = 0; a < 3; ++a) cell[a] = (int)std::floor(cam.eye[a] / spacing) - below[a];
+    const bool keep = giValid_ && spacing == giSpacing_;
+    // nothing changed for a while (the scene, the sky and lamps, where the grid is): its light is gathered; kept as it is
+    uint64_t key = castersKey(all, Mat4()) ^ (skyKey_ * 1099511628211ull) ^ uint64_t(std::llround(spacing * 64));
+    for (int a = 0; a < 3; ++a) key = (key ^ uint64_t(uint32_t(cell[a]))) * 1099511628211ull;
+    if (keep && key == giKey_) {
+        if (++giStill_ > kGiSettle) return;
+    } else {
+        giKey_ = key, giStill_ = 0;
+    }
+    // (half a cell off the round numbers walls and floors are drawn at: a probe on a face sees through it)
+    const Vec3 origin((cell[0] + 0.5) * spacing, (cell[1] + 0.5) * spacing, (cell[2] + 0.5) * spacing);
+    // the rays turned anew each frame
+    const uint64_t r = (giFrames_ + 1) * 0x9E3779B97F4A7C15ull;
+    const Vec3 axis = Vec3(double(r & 0xffff) - 32767.5, double((r >> 16) & 0xffff) - 32767.5, double((r >> 32) & 0xffff) - 32767.5);
+    const Mat4 rot = Mat4::rotation(axis.length() > 1 ? axis.normalized() : Vec3(0, 0, 1), double((r >> 48) & 0xffff) / 65535.0 * 2 * kPi);
+    State s;
+    s.color = Format::RGBA16F, s.depth = Format::None;
+    s.depthTest = s.depthWrite = false;
+    std::string terr, berr;
+    gpu::Pipeline trace = pipeline(giTrace_, s, &terr), blend = pipeline(giBlend_, s, &berr);
+    if (!trace || !blend) {
+        std::fprintf(stderr, "global illumination: %s%s\n", terr.c_str(), berr.c_str());   // (a shader that did not build)
+        giRays_ = 0;
+        freeGi();
+        return;
+    }
+    {
+        gpu::Pass pass;
+        pass.color = giRayTex_;
+        pass.viewport[2] = giRays_, pass.viewport[3] = count;
+        dev_.beginPass(pass);
+        ++frame_;
+        if (use(trace)) setFrameUniforms();   // (the grid as it was: the light bounced there so far)
+        dev_.uniformInt("uGiRays", giRays_);
+        setMat(dev_, "uRayRot", rot);
+        setVec3(dev_, "uTraceOrigin", origin);
+        dev_.uniform1("uTraceSpacing", (float)spacing);
+        fullScreen();
+        dev_.endPass();
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+        gpu::Pass pass;
+        pass.color = mode == 0 ? giIrr_[1 - giCur_] : giDepth_[1 - giCur_];
+        pass.viewport[2] = aw, pass.viewport[3] = ah;
+        dev_.beginPass(pass);
+        use(blend);
+        dev_.texture("uRays", giRayTex_, kClampNearest);
+        dev_.texture("uPrev", mode == 0 ? giIrr_[giCur_] : giDepth_[giCur_], kClampNearest);
+        dev_.uniformInt("uGiRays", giRays_);
+        setMat(dev_, "uRayRot", rot);
+        dev_.uniformInt("uMode", mode);
+        dev_.uniform3("uShift", keep ? float(cell[0] - giCell_[0]) : 0.f, keep ? float(cell[1] - giCell_[1]) : 0.f,
+                      keep ? float(cell[2] - giCell_[2]) : 0.f);
+        dev_.uniform3("uGiDims", (float)kGiDims[0], (float)kGiDims[1], (float)kGiDims[2]);
+        dev_.uniform1("uHyst", keep ? 0.94f : 0.0f);
+        dev_.uniform1("uMaxDist", (float)(spacing * 2.5));
+        fullScreen();
+        dev_.endPass();
+    }
+    giCur_ = 1 - giCur_;
+    giOrigin_ = origin, giSpacing_ = spacing;
+    for (int a = 0; a < 3; ++a) giCell_[a] = cell[a];
+    giValid_ = giActive_ = true;
+    ++giFrames_;
+    ++frame_;   // (the frame's uniforms again: the new grid)
+}
+
 // ---- Light probes -------------------------------------------------------------------------------------------------
 
 void SceneRenderer::setReflections(int size) {
@@ -2189,6 +2512,13 @@ void SceneRenderer::setProbeUniforms() {
             std::copy(a, a + 4, pos + n * 4), std::copy(b, b + 4, mn + n * 4), std::copy(c, c + 4, mx + n * 4);
             ++n;
         }
+    const bool gi = on && giActive_ && !capturing_;
+    dev_.uniformInt("uGiOn", gi);
+    dev_.texture("uGiIrr", gi ? giIrr_[giCur_] : giNone_, kClampLinear);
+    dev_.texture("uGiDepth", gi ? giDepth_[giCur_] : giNone_, kClampLinear);
+    setVec3(dev_, "uGiOrigin", giOrigin_);
+    dev_.uniform1("uGiSpacing", (float)std::max(giSpacing_, 1e-3));
+    dev_.uniform3("uGiDims", (float)kGiDims[0], (float)kGiDims[1], (float)kGiDims[2]);
     dev_.uniformInt("uProbeCount", n);
     if (n) {
         dev_.uniform("uProbePos", pos, 4, n);
@@ -2539,7 +2869,8 @@ void SceneRenderer::drawObjects(const Document& doc, const Camera& cam, double d
 }
 
 void SceneRenderer::uploadRayScene(const Casters& casters) {
-    for (const auto& [g, xf] : casters) rayScene_.setMesh(g, g->revision, g->faceTris);
+    for (const auto& [g, xf] : casters)
+        rayScene_.setMesh(g, g->revision * 1000003ull ^ g->matRevision, g->faceTris, &albedoOf(*g));
     rayScene_.endMeshes();
     rayScene_.clearInstances();
     for (const auto& [g, xf] : casters) rayScene_.addInstance(g, xf);
@@ -2997,6 +3328,16 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
         Vec3 mn, mx;
         if (sceneBounds(mn, mx)) updateProbes(doc, cam, still, mn, mx);
         if (!probesSettled()) animated_ = true;   // (drawn again, a probe's face a frame, till they are all taken)
+    }
+    giActive_ = giActive_ && giRays_ > 0;
+    if (giRays_ > 0 && probeSize_ > 0 && solidStyle && !st.xray && st.faceStyle != RenderStyle::HiddenLine) {
+        Vec3 mn, mx;
+        if (sceneBounds(mn, mx)) {
+            updateGi(all, cam, mn, mx);
+            if (giActive_ && giStill_ <= kGiSettle) animated_ = true;   // (its light gathered over frames: drawn again)
+        }
+    } else {
+        giActive_ = false;
     }
     ++frame_;   // (the frame uniforms as they now are)
 
