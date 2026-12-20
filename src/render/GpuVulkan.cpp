@@ -126,6 +126,9 @@ struct Frame {
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore acquired = VK_NULL_HANDLE;
     std::vector<std::function<void()>> garbage;
+    // the staging buffers of its uploads (freed with the garbage, or sooner: flushUploads), and their bytes
+    std::vector<std::function<void()>> staging;
+    VkDeviceSize staged = 0;
     // the uniforms' ring
     VkBuffer ring = VK_NULL_HANDLE;
     VmaAllocation ringAlloc = nullptr;
@@ -210,6 +213,7 @@ private:
     VkSampler sampler(const Sampler& s, bool shadow);
     bool flushDraw();   // the bound pipeline's uniforms and textures pushed; false: it cannot draw
     void* stage(VkDeviceSize bytes, VkBuffer& buffer);   // a staging buffer for this frame, mapped
+    void flushUploads();   // the uploads recorded so far: sent, done, and their staging buffers freed
     void genMips(VkCommandBuffer cmd, Tex& t);
 
     VulkanSetup setup_;
@@ -590,6 +594,9 @@ bool VulkanDevice::makeScreen(int w, int h) {
 void VulkanDevice::collect(Frame& f) {
     for (auto& g : f.garbage) g();
     f.garbage.clear();
+    for (auto& g : f.staging) g();
+    f.staging.clear();
+    f.staged = 0;
     f.ringUsed = 0;
 }
 
@@ -791,7 +798,27 @@ void VulkanDevice::finish() {
 
 // ---- resources
 
+void VulkanDevice::flushUploads() {
+    Frame& f = frames_[cur_];
+    if (!f.uploading) return;
+    barrierAll(f.upload);
+    vkEndCommandBuffer(f.upload);
+    f.uploading = false;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &f.upload;
+    vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(queue_);
+    for (auto& g : f.staging) g();
+    f.staging.clear();
+    f.staged = 0;
+}
+
 void* VulkanDevice::stage(VkDeviceSize bytes, VkBuffer& buffer) {
+    // (uploads past kStageFlush in one frame, as a big model's first one has: those so far sent and their staging
+    // freed, rather than gigabytes of it held until the frame is done)
+    constexpr VkDeviceSize kStageFlush = VkDeviceSize(64) << 20;
+    if (frames_[cur_].staged + bytes > kStageFlush) flushUploads();
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = std::max<VkDeviceSize>(bytes, 4);
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -803,7 +830,9 @@ void* VulkanDevice::stage(VkDeviceSize bytes, VkBuffer& buffer) {
     if (vmaCreateBuffer(vma_, &bci, &aci, &buffer, &alloc, &info) != VK_SUCCESS) return nullptr;
     VmaAllocator vma = vma_;
     VkBuffer b = buffer;
-    later([vma, b, alloc] { vmaDestroyBuffer(vma, b, alloc); });
+    Frame& f = frames_[cur_];
+    f.staging.push_back([vma, b, alloc] { vmaDestroyBuffer(vma, b, alloc); });
+    f.staged += bci.size;
     return info.pMappedData;
 }
 

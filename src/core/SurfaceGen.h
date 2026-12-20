@@ -13,7 +13,7 @@
 //    a hard edge, it stays put (no gaps there either); across soft and smooth edges it carries on.
 //  * layers: copies of the surface lifted a little above it, one over the other (s.layer 0 .. 1 in the shader).
 //  * things: rocks, pebbles, tufts of grass, strewn over cells of the face's plane.
-// Painted materials (the Texture Brush) count by their weight: relief mixes, layers and things thin out.
+// Painted materials (the Material Brush) count by their weight: relief mixes, layers and things thin out.
 #pragma once
 
 #include "Material.h"

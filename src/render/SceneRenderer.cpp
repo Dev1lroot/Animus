@@ -35,7 +35,7 @@ in vec4 aSurf;   // what the material's surface made it: layer, part, seed, heig
 in vec2 aAtlas;
 #endif
 #ifdef AN_MASK
-in vec2 aMaskUv;      // Texture Brush paint (core/PaintMask.h): its texel on the face's mask (from its tiles' box on the
+in vec2 aMaskUv;      // Material Brush paint (core/PaintMask.h): its texel on the face's mask (from its tiles' box on the
 in vec4 aMaskSel;     // page), which channel is this layer's material, which hold materials up to it (x < 0: the
 in vec4 aMaskBelow;   // colour painted over them), where its tiles are in the index: first, tiles across, down
 in vec4 aMaskRegion;
@@ -391,7 +391,7 @@ float an_sunShadow(vec3 p, vec3 n) { return uShadows ? shadowAt(p, n) : 1.0; }
 float an_lightShadow(int i, vec3 p, vec3 n) { return lightShadow(i, p, n); }
 )";
 
-// Texture Brush paint (the shared maskPaint): what kFaceVS passes on for it.
+// Material Brush paint (the shared maskPaint): what kFaceVS passes on for it.
 const char* kMaskInGlsl = R"(
 centroid in vec2 vMaskUv;   // (multisampling: shaded where a pixel's samples on the face are, not at its centre off it)
 in vec4 vMaskSel; in vec4 vMaskBelow; flat in vec4 vMaskRegion;
@@ -508,9 +508,12 @@ void main() {
     bool frame = scale > 1e-12;
     if (frame) { T /= scale; B /= scale; }
 
-    // Height: parallax occlusion in the direction of the viewer (not on layers and things, nor while baking).
-    if (frame && uHas[4] != 0 && uStrength[4] > 0.0 && vSurf.y < 0.5 && uBakeOut == 0) {
-        vec3 tv = vec3(dot(V, T), dot(V, B), dot(V, Ng));
+    // Height: parallax occlusion in the direction of the viewer (not on layers and things, nor while baking; nor
+    // where the most it moves the texture is under half a pixel: far off, its 24 steps would show nothing)
+    vec3 tv = vec3(dot(V, T), dot(V, B), dot(V, Ng));
+    float reach = length(tv.xy) / max(tv.z, 0.2) * uStrength[4] * 0.05;   // (in the texture's tiles)
+    float footprint = max(length(duv1), length(duv2));
+    if (frame && uHas[4] != 0 && uStrength[4] > 0.0 && vSurf.y < 0.5 && uBakeOut == 0 && reach > 0.5 * footprint) {
         const int steps = 24;
         float layer = 1.0 / float(steps);
         vec2 delta = tv.xy / max(tv.z, 0.2) * uStrength[4] * 0.05 * layer;
@@ -538,15 +541,17 @@ void main() {
     s.metallic = uStrength[1] * (uHas[1] != 0 ? mt_tex(_MetallicMap, uv).r : 1.0);
     s.roughness = uStrength[2] * (uHas[2] != 0 ? mt_tex(_RoughnessMap, uv).r : 1.0);
     s.normal = Ng;
-    if (frame && uHas[0] != 0) {
+    // (the maps' fine detail: none far off, where a pixel takes in much of a tile; never while baking)
+    float detail = uBakeOut > 0 ? 1.0 : mt_detail(uv);
+    if (frame && uHas[0] != 0 && detail > 0.0) {
         vec3 t = mt_tex(_NormalMap, uv).xyz * 2.0 - 1.0;
         if (uFlipY) t.y = -t.y;
-        t.xy *= uStrength[0];
+        t.xy *= uStrength[0] * detail;
         s.normal = normalize(T * t.x + B * t.y + Ng * max(t.z, 1e-3));
     }
     s.emission = lin(uEmission) * uStrength[5];
     if (uHas[5] != 0) s.emission *= lin(mt_tex(_EmissionMap, uv).rgb);
-    s.ao = uHas[3] != 0 ? mix(1.0, mt_tex(_OcclusionMap, uv).r, uStrength[3]) : 1.0;
+    s.ao = uHas[3] != 0 && detail > 0.0 ? mix(1.0, mt_tex(_OcclusionMap, uv).r, uStrength[3] * detail) : 1.0;
     s.alpha = vertexColor.a * baseAlpha;
     if (uHas[6] != 0) s.alpha *= mix(1.0, mt_tex(_OpacityMap, uv).r, uStrength[6]);
     s.layer = vSurf.x;
@@ -960,6 +965,19 @@ const char* kDepthFS = R"(
 void main() {}
 )";
 
+// a grass card's shadow: its blades alone (core/SurfaceGen's cards; Shading's srf_blades, as it is drawn)
+const char* kCardDepthMain = R"(
+in vec4 vSurf;
+void main() {
+    if (vSurf.y <= 2.5) return;
+    // (each blade a texel wider either side: thinner than the filter that softens shadows, they would fade away)
+    float shade, d = fwidth(vSurf.w);
+    if (srf_blades(vSurf.w, vSurf.x, vSurf.z, shade) < 0.5 && srf_blades(vSurf.w - d, vSurf.x, vSurf.z, shade) < 0.5 &&
+        srf_blades(vSurf.w + d, vSurf.x, vSurf.z, shade) < 0.5)
+        discard;
+}
+)";
+
 // Light rays (cinematic): light scattered by the air towards the camera, marched along each pixel's view ray up to
 // the surface behind it. The sun's shafts come from its shadow maps; lamps make beams, blocked by the model through
 // ray tracing.
@@ -1233,6 +1251,7 @@ bool SceneRenderer::initialize(std::string* log) {
     sky_ = {kScreenVS, std::string(shading::glslEnvironment()) + shadowGlsl(hwRays_) + shading::glslSky() + kSkyMain, Layout::Screen, {}};
     flat_ = {kFlatVS, kFlatFS, Layout::Flat, {}};
     depth_ = {kFlatVS, kDepthFS, Layout::Position, {}};
+    cardDepth_ = {kFaceVS, std::string(shading::glslBlades()) + kCardDepthMain, Layout::Face, {}};
     ao_ = {kScreenVS, std::string(kViewPosGlsl) + kAoMain, Layout::Screen, {}};
     aoBlend_ = {kScreenVS, std::string(kViewPosGlsl) + kAoBlendMain, Layout::Screen, {}};
     volume_ = {kScreenVS,
@@ -1270,6 +1289,9 @@ bool SceneRenderer::initialize(std::string* log) {
     State depthOnly;
     depthOnly.color = Format::None;
     check(depth_, depthOnly, "depth");
+    State cardShadow = depthOnly;
+    cardShadow.bias = true;
+    check(cardDepth_, cardShadow, "grass shadows");
     State aoState = screen;
     aoState.color = Format::R8, aoState.depth = Format::None;
     check(ao_, aoState, "ambient occlusion");
@@ -1400,7 +1422,7 @@ uint64_t SceneRenderer::castersKey(const Casters& casters, const Mat4& vp) {
     mix(vp.m, sizeof(vp.m));
     for (const auto& [g, xf] : casters) {
         mix(&g, sizeof(g));
-        mix(&g->revision, sizeof(g->revision));
+        mix(&g->geomRevision, sizeof(g->geomRevision));   // (paint casts no other shadow)
         mix(&g->matRevision, sizeof(g->matRevision));   // (a material made see-through casts no more)
         mix(xf.m, sizeof(xf.m));
     }
@@ -1410,8 +1432,10 @@ uint64_t SceneRenderer::castersKey(const Casters& casters, const Mat4& vp) {
 void SceneRenderer::invalidate() {
     shadowKey_ = nearKey_ = boundsKey_ = 0;
     skyKey_ = sceneKey_ = 0;   // (the probes taken again)
-    top_.revision = 0;
-    for (auto& [d, g] : defs_) g.revision = 0;
+    probes_ = {}, probeBusy_ = -1;   // (and placed again: another level's ground, its water, are not this one's)
+    probeWet_.clear();
+    top_.revision = top_.geomRevision = 0;
+    for (auto& [d, g] : defs_) g.revision = g.geomRevision = 0;
     builtMatRevision_ = 0;
 }
 
@@ -1535,7 +1559,7 @@ void SceneRenderer::freeMaskPages(MeshGpu& g) {
     }
     g.maskPages.clear();
     g.maskSlots.clear();
-    g.maskCells = 0;
+    for (int k = 0; k < 2; ++k) g.maskFilling[k] = -1, g.maskFilled[k] = 0, g.maskFreeCells[k].clear();
     if (g.maskIndex) dev_.destroy(g.maskIndex);
     g.maskIndex = {};
     g.maskIndexRows = 0;
@@ -1549,11 +1573,13 @@ void SceneRenderer::freeMaskPages(MeshGpu& g) {
 SceneRenderer::MeshGpu::MaskRegion SceneRenderer::maskRegion(MeshGpu& g, Id f, int size) {
     MeshGpu::MaskRegion r;
     r.size = size;
-    auto fit = std::find_if(g.maskFree.begin(), g.maskFree.end(), [&](const MeshGpu::MaskRegion& q) { return q.size >= size; });
+    // (the smallest free run it fits in: a face painted again mostly takes back the one it gave up)
+    auto fit = g.maskFree.lower_bound(size);
     if (fit != g.maskFree.end()) {
-        r.base = fit->base;
-        if (fit->size == size) g.maskFree.erase(fit);
-        else fit->base += size, fit->size -= size;
+        const int base = fit->second, left = fit->first - size;
+        g.maskFree.erase(fit);
+        r.base = base;
+        if (left > 0) g.maskFree.emplace(left, base + size);
     } else {
         r.base = (int)(g.maskIndexData.size() / 4);
         g.maskIndexData.resize(g.maskIndexData.size() + size_t(size) * 4);
@@ -1569,7 +1595,7 @@ SceneRenderer::MeshGpu::MaskRegion SceneRenderer::maskRegion(MeshGpu& g, Id f, i
 void SceneRenderer::freeMaskRegions(MeshGpu& g, Id f) {
     auto it = g.maskRegions.find(f);
     if (it == g.maskRegions.end()) return;
-    for (const MeshGpu::MaskRegion& r : it->second) g.maskFree.push_back(r);
+    for (const MeshGpu::MaskRegion& r : it->second) g.maskFree.emplace(r.size, r.base);
     g.maskRegions.erase(it);
 }
 
@@ -1593,43 +1619,87 @@ void SceneRenderer::sendMaskIndex(MeshGpu& g) {
     g.maskIndexDirtyFrom = g.maskIndexDirtyTo = -1;
 }
 
-int SceneRenderer::maskSlot(MeshGpu& g, Id f, const FaceMask& mask, const MaskTileKey& key) {
-    // what it shows: its tile and the edges of its neighbours
+void SceneRenderer::freeMaskSlots(MeshGpu& g, Id f, const FaceMask* keep) {
+    for (auto it = g.maskSlots.lower_bound({f, INT_MIN, INT_MIN}); it != g.maskSlots.end() && std::get<0>(it->first) == f;) {
+        const auto& [ff, x, y] = it->first;
+        if (keep && keep->tiles.count({x, y})) {
+            ++it;
+            continue;
+        }
+        g.maskFreeCells[it->second.slot >= 0 ? 1 : 0].push_back({it->second.page, it->second.at});
+        it = g.maskSlots.erase(it);
+    }
+}
+
+std::pair<int, int> SceneRenderer::maskSlot(MeshGpu& g, Id f, const FaceMask& mask, const MaskTileKey& key, int slotK) {
+    // what it shows: its tile and the edges of its neighbours, and the slot its page holds
     uint64_t want = 1469598103934665603ull;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
             auto it = mask.tiles.find({key.first + dx, key.second + dy});
             want = (want ^ (it == mask.tiles.end() ? 0 : it->second->revision)) * 1099511628211ull;
         }
+    want = (want ^ uint64_t(slotK + 2)) * 1099511628211ull;
+    const int kind = slotK >= 0 ? 1 : 0;
     auto [it, fresh] = g.maskSlots.try_emplace({f, key.first, key.second});
     MeshGpu::MaskSlot& slot = it->second;
-    if (fresh) slot.cell = g.maskCells++;
-    else if (slot.key == want) return slot.cell;
-    slot.key = want;
-    const int page = slot.cell / (kMaskPageCells * kMaskPageCells), at = slot.cell % (kMaskPageCells * kMaskPageCells);
-    while ((int)g.maskPages.size() <= page) {
-        MeshGpu::MaskPage pg;
-        gpu::TextureDesc d;   // (no mipmaps: they would blur tiles into their neighbours on the page)
+    if (!fresh && slot.key == want) return {slot.page, slot.at};
+    if (!fresh && (slot.slot >= 0) != (kind == 1)) {   // (its face's paint changed kind: its cell given back)
+        g.maskFreeCells[slot.slot >= 0 ? 1 : 0].push_back({slot.page, slot.at});
+        fresh = true;
+    }
+    if (fresh) {
+        constexpr int perPage = kMaskPageCells * kMaskPageCells;
+        if (!g.maskFreeCells[kind].empty()) {
+            std::tie(slot.page, slot.at) = g.maskFreeCells[kind].back();
+            g.maskFreeCells[kind].pop_back();
+        } else {
+            if (g.maskFilling[kind] < 0 || g.maskFilled[kind] == perPage) {
+                gpu::TextureDesc d;   // (no mipmaps: they would blur tiles into their neighbours on the page)
+                d.width = d.height = kMaskPageSize;
+                d.format = kind ? gpu::Format::R8 : gpu::Format::RGBA8;
+                MeshGpu::MaskPage pg;
+                pg.cover = dev_.createTexture(d);
+                pg.one = kind == 1;
+                g.maskFilling[kind] = (int)g.maskPages.size(), g.maskFilled[kind] = 0;
+                g.maskPages.push_back(pg);
+            }
+            slot.page = g.maskFilling[kind], slot.at = g.maskFilled[kind]++;
+        }
+    }
+    slot.key = want, slot.slot = slotK;
+    MeshGpu::MaskPage& pg = g.maskPages[slot.page];
+    // (a page's colour only once a colour is painted on a tile there, or round it: most paint is materials only)
+    bool colour = false;
+    for (int dy = -1; dy <= 1 && !colour; ++dy)
+        for (int dx = -1; dx <= 1 && !colour; ++dx) {
+            auto t = mask.tiles.find({key.first + dx, key.second + dy});
+            colour = t != mask.tiles.end() && (t->second->has & kMaskHasColour);
+        }
+    if (colour && !pg.color) {
+        gpu::TextureDesc d;
         d.width = d.height = kMaskPageSize;
-        pg.cover = dev_.createTexture(d);
-        pg.color = dev_.createTexture(d);
-        g.maskPages.push_back(pg);
+        std::vector<uint8_t> clear(size_t(kMaskPageSize) * kMaskPageSize * 4, 0);
+        pg.color = dev_.createTexture(d, clear.data());
     }
     std::vector<uint8_t> px(size_t(kMaskCell) * kMaskCell * 4);
-    for (const bool cover : {true, false}) {
-        maskTileWithBorder(mask, key, cover, px.data());
-        dev_.updateTexture(cover ? g.maskPages[page].cover : g.maskPages[page].color, px.data(), 0, (at % kMaskPageCells) * kMaskCell,
-                           (at / kMaskPageCells) * kMaskCell, kMaskCell, kMaskCell);
+    const int x = (slot.at % kMaskPageCells) * kMaskCell, y = (slot.at / kMaskPageCells) * kMaskCell;
+    maskCell(mask, key, false, slotK, px.data());
+    dev_.updateTexture(pg.cover, px.data(), 0, x, y, kMaskCell, kMaskCell);
+    if (pg.color) {   // (cleared where it has none: the cell may have been another tile's)
+        maskCell(mask, key, true, -1, px.data());
+        dev_.updateTexture(pg.color, px.data(), 0, x, y, kMaskCell, kMaskCell);
     }
-    return slot.cell;
+    return {slot.page, slot.at};
 }
 
 namespace {
 // The box of the local changes that took the mesh from revision `from` to the one it has; false if it was changed
-// otherwise too (it is built again whole).
-bool localChangeSince(const Mesh& m, uint64_t from, std::pair<Vec3, Vec3>& box) {
+// otherwise too (it is built again whole). masksOnly: all of them changed only faces' masks.
+bool localChangeSince(const Mesh& m, uint64_t from, std::pair<Vec3, Vec3>& box, bool& masksOnly) {
     const auto& log = m.localChanges();
     bool any = false;
+    masksOnly = true;
     for (size_t guard = 0; from != m.revision && guard <= log.size(); ++guard) {
         auto it = std::find_if(log.rbegin(), log.rend(), [&](const Mesh::LocalChange& c) { return c.from == from; });
         if (it == log.rend()) return false;
@@ -1639,6 +1709,7 @@ bool localChangeSince(const Mesh& m, uint64_t from, std::pair<Vec3, Vec3>& box) 
             box.second[k] = std::max(box.second[k], it->mx[k]);
         }
         any = true;
+        masksOnly = masksOnly && it->masksOnly;
         from = it->to;
     }
     return from == m.revision && any;
@@ -1706,11 +1777,13 @@ SceneRenderer::MeshGpu& SceneRenderer::meshGpu(const Document& doc, Id def) {
     g.source = &m;
     if (g.revision != m.revision || g.matRevision != doc.materialsRevision || g.heatKey != hk) {
         std::pair<Vec3, Vec3> box;
+        bool masksOnly = false;
         const bool local = g.matRevision == doc.materialsRevision && g.heatKey == hk && !g.chunks.empty() &&
-                           m.faces.size() >= g.faceChunk.size() && localChangeSince(m, g.revision, box);
-        buildMesh(g, m, doc, def, local ? &box : nullptr);
+                           m.faces.size() >= g.faceChunk.size() && localChangeSince(m, g.revision, box, masksOnly);
+        buildMesh(g, m, doc, def, local ? &box : nullptr, local && masksOnly);
         g.heatKey = hk;
         m.bounds(g.bmin, g.bmax, g.bany);
+        if (!(local && masksOnly)) g.geomRevision = m.revision;
         g.revision = m.revision;
         g.matRevision = doc.materialsRevision;
     }
@@ -1789,7 +1862,7 @@ uint64_t SceneRenderer::heatKey(const Document& doc, Id def) const {
     return k | 1;
 }
 
-void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id def, const std::pair<Vec3, Vec3>* changed) {
+void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id def, const std::pair<Vec3, Vec3>* changed, bool masksOnly) {
     const RenderStyle& st = doc.style;
     // the bone weight heat map: each vertex of the loose geometry by its weight of the bone, a component's geometry
     // whole (1 when an instance of it is bound to the bone)
@@ -1901,16 +1974,17 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
                 std::vector<std::pair<MaskTileKey, int>> cells;
             };
             std::map<int, OnPage> pages;
+            const int one = maskOneSlot(mk);
+            freeMaskSlots(g, f, &mk);   // (the cells of tiles it no longer has)
             for (const auto& [key, tile] : mk.tiles) {
-                const int cell = maskSlot(g, f, mk, key);
-                OnPage& op = pages[cell / (kMaskPageCells * kMaskPageCells)];
+                const auto [page, at] = maskSlot(g, f, mk, key, one);
+                OnPage& op = pages[page];
                 op.x0 = std::min(op.x0, key.first), op.x1 = std::max(op.x1, key.first);
                 op.y0 = std::min(op.y0, key.second), op.y1 = std::max(op.y1, key.second);
-                op.cells.push_back({key, cell % (kMaskPageCells * kMaskPageCells)});
-                for (size_t i = 0; i < tile->cover.size(); i += 4) {
-                    for (int k = 0; k < kMaskSlots; ++k) op.has[k] = op.has[k] || tile->cover[i + k];
-                    op.colour = op.colour || tile->color[i + 3];
-                }
+                op.cells.push_back({key, at});
+                // (what is painted on it, as the paint summed it up: its texels are not read again)
+                for (int k = 0; k < kMaskSlots; ++k) op.has[k] = op.has[k] || (tile->has >> k & 1);
+                op.colour = op.colour || (tile->has & kMaskHasColour);
             }
             std::vector<MaskAtlas::Region> regions;
             for (auto& [page, op] : pages) {
@@ -1924,6 +1998,7 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
                 q.page = page, q.base = r.base, q.w = w, q.h = h, q.x0 = op.x0, q.y0 = op.y0;
                 std::copy(op.has, op.has + kMaskSlots, q.has);
                 q.colour = op.colour;
+                q.one = g.maskPages[size_t(page)].one;
                 regions.push_back(q);
             }
             return regions;
@@ -1934,7 +2009,8 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
     };
     const double big = std::numeric_limits<double>::infinity();
     // first each chunk built: its faces still there (its overlay triangles are made again), and their corners' box
-    for (int ci = 0; ci < (int)g.chunks.size(); ++ci) {
+    // (only masks changed: the faces are as they were)
+    for (int ci = 0; ci < (int)g.chunks.size() && !masksOnly; ++ci) {
         if (!dirty[ci]) continue;
         MeshChunk& ch = g.chunks[ci];
         std::erase_if(ch.faces, [&](Id f) {
@@ -1974,12 +2050,18 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
             src.limits.maxPieceTris = size_t(src.limits.maxPieceTris * share);
             src.limits.maxCards = size_t(src.limits.maxCards * share);
         }
-        for (Id f : ch.faces) freeMaskRegions(g, f);   // (made again, as it is now)
-        MeshDraw drawn = buildMeshDraw(src, ch.faces, g.chunks.size() > 1 ? around : std::vector<Id>());
+        for (Id f : ch.faces) {   // (made again, as it is now)
+            freeMaskRegions(g, f);
+            if (!m.faces[f].mask) freeMaskSlots(g, f, nullptr);
+        }
+        // (only masks changed: their layers made again, the faces' batches and buffer kept)
+        MeshDraw drawn = masksOnly ? buildMaskDraw(src, ch.faces, g.chunks.size() > 1 ? around : std::vector<Id>())
+                                   : buildMeshDraw(src, ch.faces, g.chunks.size() > 1 ? around : std::vector<Id>());
         for (auto& [f, t] : drawn.faceTris) g.faceTris[f] = std::move(t);
 
         std::vector<float> all, maskAll;
-        ch.batches.clear();
+        if (masksOnly) std::erase_if(ch.batches, [](const Batch& b) { return b.mask; });
+        else ch.batches.clear();
         for (const DrawBatch& db : drawn.batches) {
             Batch b;
             b.matFront = db.matFront, b.matBack = db.matBack;
@@ -2009,13 +2091,6 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
             ch.batches.push_back(b);
         }
 
-        // the box of all it draws (for the view)
-        ch.bmin = Vec3(big, big, big);
-        ch.bmax = Vec3(-big, -big, -big);
-        ch.bany = false;
-        for (size_t i = 0; i + kFaceStride <= all.size(); i += kFaceStride)
-            growBox(ch.bmin, ch.bmax, Vec3(all[i], all[i + 1], all[i + 2])), ch.bany = true;
-
         auto upload = [&](gpu::Buffer& b, const std::vector<float>& data) {
             if (data.empty()) {
                 if (b) dev_.destroy(b), b = {};
@@ -2024,6 +2099,16 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
             if (b) dev_.updateBuffer(b, data.data(), data.size() * sizeof(float));
             else b = dev_.createBuffer(data.data(), data.size() * sizeof(float));
         };
+        if (masksOnly) {   // (the faces, and the box of them, as they were)
+            upload(ch.maskVbo, maskAll);
+            continue;
+        }
+        // the box of all it draws (for the view)
+        ch.bmin = Vec3(big, big, big);
+        ch.bmax = Vec3(-big, -big, -big);
+        ch.bany = false;
+        for (size_t i = 0; i + kFaceStride <= all.size(); i += kFaceStride)
+            growBox(ch.bmin, ch.bmax, Vec3(all[i], all[i + 1], all[i + 2])), ch.bany = true;
         upload(ch.vbo, all);
         upload(ch.maskVbo, maskAll);   // (the masks' layers: their own vertices, kMaskStride each)
     }
@@ -2184,8 +2269,10 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                 if (!vb) continue;
                 // a mask's layer: its page (the materials' channels, or the colour) and the index of its tiles
                 curMaskTex_ = curMaskIndex_ = {};
+                curMaskOne_ = false;
                 if (b.mask && b.maskPage >= 0 && b.maskPage < (int)g.maskPages.size() && g.maskIndex) {
                     curMaskTex_ = b.maskColour ? g.maskPages[b.maskPage].color : g.maskPages[b.maskPage].cover;
+                    curMaskOne_ = !b.maskColour && g.maskPages[b.maskPage].one;
                     curMaskIndex_ = g.maskIndex;
                 }
                 const bool transparent = b.transparent || b.paint || xray || fade > 0;
@@ -2197,6 +2284,7 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                     if (!bindFace(b.mask, transparent)) return;
                     dev_.cull(c);
                     dev_.uniformInt("uMask", (bool)curMaskTex_);
+                    dev_.uniformInt("uMaskOne", curMaskOne_);
                     dev_.texture("uMaskTex", curMaskTex_, kClampLinear);
                     dev_.texture("uMaskIndex", curMaskIndex_, kClampNearest);
                     dev_.uniform1("uAlpha", alpha);
@@ -2232,6 +2320,7 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
         }
     }
     curMaskTex_ = curMaskIndex_ = {};
+    curMaskOne_ = false;
 }
 
 // A custom shader's own uniforms: _Time, its properties (as set, else their default()); for a depth pass also its
@@ -2274,6 +2363,7 @@ void SceneRenderer::drawSurfaceSide(const Batch& b, gpu::Buffer vb, const Materi
     setMat(dev_, "uModel", model);
     setNormalMatrix(dev_, model);
     dev_.uniformInt("uMask", (bool)curMaskTex_);
+    dev_.uniformInt("uMaskOne", curMaskOne_);
     dev_.texture("uMaskTex", curMaskTex_, kClampLinear);
     dev_.texture("uMaskIndex", curMaskIndex_, kClampNearest);
     dev_.uniform1("uFade", fade > 0 ? 0.55f : 0.0f);
@@ -2389,7 +2479,7 @@ void SceneRenderer::freeGi() {
 }
 
 const std::vector<std::array<float, 3>>& SceneRenderer::albedoOf(const MeshGpu& g) {
-    const uint64_t key = g.revision * 1000003ull ^ g.matRevision;
+    const uint64_t key = g.geomRevision * 1000003ull ^ g.matRevision;
     if (g.albedoKey == key && g.faceAlbedo.size() == g.faceTris.size()) return g.faceAlbedo;
     g.albedoKey = key;
     g.faceAlbedo.assign(g.faceTris.size(), {0.6f, 0.6f, 0.6f});
@@ -2552,6 +2642,7 @@ void SceneRenderer::freeProbes() {
     probeMade_ = 0;
     probeBusy_ = -1;
     probes_ = {};
+    probeWet_.clear();
     skyProbeReady_ = false;
     skyKey_ = sceneKey_ = sceneKeySeen_ = 0;
 }
@@ -2597,15 +2688,16 @@ void SceneRenderer::setProbeUniforms() {
     int n = 0;
     float pos[kProbeSlots * 4], mn[kProbeSlots * 4], mx[kProbeSlots * 4];
     if (on && !capturing_)
-        for (int i = 0; i < kProbeSlots; ++i) {
-            const ProbeSlot& q = probes_[i];
-            if (!q.used || !q.ready) continue;
-            const float a[4] = {(float)q.pos.x, (float)q.pos.y, (float)q.pos.z, float((1 + i) * kProbeLevels)};
-            const float b[4] = {(float)q.bmin.x, (float)q.bmin.y, (float)q.bmin.z, 0};
-            const float c[4] = {(float)q.bmax.x, (float)q.bmax.y, (float)q.bmax.z, 0};
-            std::copy(a, a + 4, pos + n * 4), std::copy(b, b + 4, mn + n * 4), std::copy(c, c + 4, mx + n * 4);
-            ++n;
-        }
+        for (int water = 1; water >= 0; --water)   // (water's first: the first box that holds a point serves it)
+            for (int i = 0; i < kProbeSlots; ++i) {
+                const ProbeSlot& q = probes_[i];
+                if (!q.used || !q.ready || (q.water != kNone) != (water == 1)) continue;
+                const float a[4] = {(float)q.pos.x, (float)q.pos.y, (float)q.pos.z, float((1 + i) * kProbeLevels)};
+                const float b[4] = {(float)q.bmin.x, (float)q.bmin.y, (float)q.bmin.z, (float)q.zmin};
+                const float c[4] = {(float)q.bmax.x, (float)q.bmax.y, (float)q.bmax.z, (float)q.zmax};
+                std::copy(a, a + 4, pos + n * 4), std::copy(b, b + 4, mn + n * 4), std::copy(c, c + 4, mx + n * 4);
+                ++n;
+            }
     const bool gi = on && giActive_ && !capturing_;
     dev_.uniformInt("uGiOn", gi);
     dev_.texture("uGiIrr", gi ? giIrr_[giCur_] : giNone_, kClampLinear);
@@ -2713,7 +2805,40 @@ double SceneRenderer::groundUnder(const Casters& casters, double x, double y, do
     return best;
 }
 
-void SceneRenderer::updateProbes(const Document& doc, const Camera& cam, const Casters& casters, const Vec3& mn, const Vec3& mx) {
+bool SceneRenderer::squareIsWater(const Casters& casters, const std::vector<WaterBody>& waters, int cx, int cy) {
+    if (waters.empty()) return false;
+    const auto key = std::make_pair(cx, cy);
+    if (auto it = probeWet_.find(key); it != probeWet_.end()) return it->second;
+    const double C = kProbeCell;
+    bool near = false;   // (no water over the square: not measured)
+    for (const WaterBody& w : waters) near = near || !(w.bmax.x < cx * C || w.bmin.x > (cx + 1) * C || w.bmax.y < cy * C || w.bmin.y > (cy + 1) * C);
+    bool wet = near;
+    if (near) {
+        Casters land;   // (what is not water)
+        for (const auto& c : casters) {
+            bool water = false;
+            for (const WaterBody& w : waters)
+                for (const auto& m : w.meshes) water = water || (m.first == c.first && std::memcmp(m.second.m, c.second.m, sizeof m.second.m) == 0);
+            if (!water) land.push_back(c);
+        }
+        static const double kAt[5][2] = {{0.5, 0.5}, {0.1, 0.1}, {0.9, 0.1}, {0.1, 0.9}, {0.9, 0.9}};
+        for (int k = 0; k < 5 && wet; ++k) {
+            const double x = (cx + kAt[k][0]) * C, y = (cy + kAt[k][1]) * C;
+            double top = -std::numeric_limits<double>::infinity();
+            for (const WaterBody& w : waters)
+                if (x >= w.bmin.x && x <= w.bmax.x && y >= w.bmin.y && y <= w.bmax.y) {
+                    const double s = groundUnder(w.meshes, x, y, w.bmax.z + 1);
+                    if (std::isfinite(s)) top = std::max(top, s);
+                }
+            wet = std::isfinite(top) && !(groundUnder(land, x, y, std::numeric_limits<double>::infinity()) > top);
+        }
+    }
+    probeWet_[key] = wet;
+    return wet;
+}
+
+void SceneRenderer::updateProbes(const Document& doc, const Camera& cam, const Casters& casters, const std::vector<WaterBody>& waters,
+                                 const Vec3& mn, const Vec3& mx) {
     if (probeSize_ <= 0 || !makeProbeTextures()) return;
     const RenderStyle& st = doc.style;
     // the sky's probe, again when the sky or the sun changes (and the others relit)
@@ -2749,38 +2874,87 @@ void SceneRenderer::updateProbes(const Document& doc, const Camera& cam, const C
     if (sk != sceneKey_ && (sceneKey_ == 0 || now - sceneChanged_ > std::chrono::seconds(1))) {
         sceneKey_ = sk;
         for (ProbeSlot& q : probes_) q.face = 0;
+        probeWet_.clear();
     }
-    // the squares nearest the eye that the level reaches, nearest first
+    // the bodies of water near the eye (one probe each, above the middle of its surface: it serves all of it), then
+    // the squares nearest the eye that the level reaches and that are not only water, nearest first
     const double C = kProbeCell;
+    struct Want {
+        double dist;
+        int cx, cy;
+        Id water;
+        bool operator<(const Want& o) const { return dist < o.dist; }
+    };
+    std::vector<Want> wantWater, want;
+    for (const WaterBody& w : waters) {
+        const double dx = std::max({w.bmin.x - cam.eye.x, 0.0, cam.eye.x - w.bmax.x}),
+                     dy = std::max({w.bmin.y - cam.eye.y, 0.0, cam.eye.y - w.bmax.y});
+        const double d = std::hypot(dx, dy);
+        if (d <= 3.5 * C) wantWater.push_back({d, 0, 0, w.id});
+    }
+    std::sort(wantWater.begin(), wantWater.end());
+    if ((int)wantWater.size() > kProbeSlots / 2) wantWater.resize(kProbeSlots / 2);
     const int ecx = (int)std::floor(cam.eye.x / C), ecy = (int)std::floor(cam.eye.y / C);
-    std::vector<std::pair<double, std::pair<int, int>>> want;
     for (int dy = -3; dy <= 3; ++dy)
         for (int dx = -3; dx <= 3; ++dx) {
             const int cx = ecx + dx, cy = ecy + dy;
             if ((cx + 1) * C < mn.x || cx * C > mx.x || (cy + 1) * C < mn.y || cy * C > mx.y) continue;
-            want.push_back({std::hypot((cx + 0.5) * C - cam.eye.x, (cy + 0.5) * C - cam.eye.y), {cx, cy}});
+            want.push_back({std::hypot((cx + 0.5) * C - cam.eye.x, (cy + 0.5) * C - cam.eye.y), cx, cy, kNone});
         }
     std::sort(want.begin(), want.end());
-    if ((int)want.size() > kProbeSlots) want.resize(kProbeSlots);
+    {   // (only water: its own probe serves it; measured only for the squares that would get one)
+        std::vector<Want> dry;
+        for (const Want& w : want) {
+            if ((int)(dry.size() + wantWater.size()) >= kProbeSlots) break;
+            if (!squareIsWater(casters, waters, w.cx, w.cy)) dry.push_back(w);
+        }
+        want = std::move(wantWater);
+        want.insert(want.end(), dry.begin(), dry.end());
+    }
+    auto same = [](const ProbeSlot& q, const Want& w) {
+        return q.used && q.water == w.water && (w.water != kNone || (q.cx == w.cx && q.cy == w.cy));
+    };
     for (int i = 0; i < kProbeSlots; ++i) {
         ProbeSlot& q = probes_[i];
         if (!q.used) continue;
         bool kept = false;
-        for (const auto& w : want) kept = kept || (w.second.first == q.cx && w.second.second == q.cy);
+        for (const Want& w : want) kept = kept || same(q, w);
         if (!kept) {
             q = ProbeSlot();
             if (probeBusy_ == i) probeBusy_ = -1;
         }
     }
-    for (const auto& w : want) {
-        bool have = false;
-        for (const ProbeSlot& q : probes_) have = have || (q.used && q.cx == w.second.first && q.cy == w.second.second);
-        if (have) continue;
+    // a body of water's probe: a metre above the middle of its surface, serving its box; its reflections corrected
+    // to the level's height (not to the water's own box, a thin one)
+    auto placeWater = [&](ProbeSlot& q, const WaterBody& w) {
+        const Vec3 pos((w.bmin.x + w.bmax.x) * 0.5, (w.bmin.y + w.bmax.y) * 0.5, w.bmax.z + 1.0);
+        const Vec3 bmin = w.bmin - Vec3(0.25, 0.25, 0.25), bmax = w.bmax + Vec3(0.25, 0.25, 0.25);
+        if (q.ready && (q.pos - pos).length() < 1e-6 && (q.bmin - bmin).length() < 1e-6 && (q.bmax - bmax).length() < 1e-6) return;
+        q.pos = pos, q.bmin = bmin, q.bmax = bmax;
+        q.zmin = std::min(mn.z, pos.z) - 1, q.zmax = std::max(mx.z, pos.z) + 1;
+        q.face = 0, q.ready = false;
+        if (probeBusy_ == int(&q - probes_.data())) probeBusy_ = -1;
+    };
+    for (const Want& w : want) {
+        ProbeSlot* have = nullptr;
+        for (ProbeSlot& q : probes_) have = have ? have : same(q, w) ? &q : nullptr;
+        if (have) {
+            if (w.water != kNone)   // (a body of water that moved or changed: taken again)
+                for (const WaterBody& b : waters)
+                    if (b.id == w.water) placeWater(*have, b);
+            continue;
+        }
         for (ProbeSlot& q : probes_)
             if (!q.used) {
                 q = ProbeSlot();
                 q.used = true;
-                q.cx = w.second.first, q.cy = w.second.second;
+                if (w.water != kNone) {
+                    q.water = w.water;
+                    for (const WaterBody& b : waters)
+                        if (b.id == w.water) placeWater(q, b);
+                    break;
+                }
+                q.cx = w.cx, q.cy = w.cy;
                 // (in the middle of what of its square the level covers: a small model's probe stands in it)
                 const double x = (std::max(q.cx * C, mn.x) + std::min((q.cx + 1) * C, mx.x)) * 0.5,
                              y = (std::max(q.cy * C, mn.y) + std::min((q.cy + 1) * C, mx.y)) * 0.5;
@@ -2788,15 +2962,15 @@ void SceneRenderer::updateProbes(const Document& doc, const Camera& cam, const C
                 q.pos = Vec3(x, y, std::isfinite(g) ? g + 1.7 : std::clamp(cam.eye.z, mn.z, mx.z));
                 q.bmin = Vec3(q.cx * C, q.cy * C, std::min(mn.z, q.pos.z) - 1);
                 q.bmax = Vec3((q.cx + 1) * C, (q.cy + 1) * C, std::max(mx.z, q.pos.z) + 1);
+                q.zmin = q.bmin.z, q.zmax = q.bmax.z;
                 break;
             }
     }
-    // a face of one of them a frame: the nearest that is not up to date
+    // a face of one of them a frame: the nearest that is not up to date (water's first)
     if (probeBusy_ < 0)
-        for (const auto& w : want)
+        for (const Want& w : want)
             for (int i = 0; i < kProbeSlots && probeBusy_ < 0; ++i)
-                if (probes_[i].used && probes_[i].cx == w.second.first && probes_[i].cy == w.second.second && probes_[i].face < 6)
-                    probeBusy_ = i;
+                if (same(probes_[i], w) && probes_[i].face < 6) probeBusy_ = i;
     if (probeBusy_ < 0) return;
     ProbeSlot& q = probes_[probeBusy_];
     static const Vec3 kFwd[6] = {Vec3(1, 0, 0), Vec3(-1, 0, 0), Vec3(0, 1, 0), Vec3(0, -1, 0), Vec3(0, 0, 1), Vec3(0, 0, -1)};
@@ -2973,7 +3147,7 @@ void SceneRenderer::uploadHwRays(const Casters& casters) {
     for (const auto& [g, xf] : casters) {
         HwMesh& m = hwMeshes_[g];
         m.used = true;
-        const uint64_t rev = g->revision * 1000003ull ^ g->matRevision;
+        const uint64_t rev = g->geomRevision * 1000003ull ^ g->matRevision;
         if (m.made && m.rev == rev) continue;
         m.made = true, m.rev = rev;
         if (m.accel) dev_.destroy(m.accel);
@@ -3081,7 +3255,7 @@ void SceneRenderer::uploadRayScene(const Casters& casters) {
         return;
     }
     for (const auto& [g, xf] : casters)
-        rayScene_.setMesh(g, g->revision * 1000003ull ^ g->matRevision, g->faceTris, &albedoOf(*g));
+        rayScene_.setMesh(g, g->geomRevision * 1000003ull ^ g->matRevision, g->faceTris, &albedoOf(*g));
     rayScene_.endMeshes();
     rayScene_.clearInstances();
     for (const auto& [g, xf] : casters) rayScene_.addInstance(g, xf);
@@ -3111,7 +3285,7 @@ void SceneRenderer::uploadRayScene(const Casters& casters) {
     rtEps_ = std::clamp(rtRadius_ * 5e-5, 1e-4, 0.02);
 }
 
-void SceneRenderer::drawShadowCasters(gpu::Texture depth, int size, const Mat4& vp, const Casters& casters) {
+void SceneRenderer::drawShadowCasters(gpu::Texture depth, int size, const Mat4& vp, const Casters& casters, bool cards) {
     gpu::Pass pass;
     pass.depth = depth;   // (a depth texture alone)
     pass.clearColor = false;
@@ -3134,6 +3308,31 @@ void SceneRenderer::drawShadowCasters(gpu::Texture depth, int size, const Mat4& 
             if (g->chunks.size() > 1 && c.bany && outside(c.bmin, c.bmax, xf)) continue;
             for (const Batch& b : c.batches)
                 if (!b.transparent && !b.paint && !b.shell && !b.cutout && !b.mask) drawBatchDepth(b, c.vbo, vp, xf, Cull::None);
+        }
+    }
+    if (cards) {   // (after the rest: one pipeline for them all)
+        State s;
+        s.color = Format::None, s.depth = Format::Depth32F;
+        s.bias = true;
+        const gpu::Pipeline p = pipeline(cardDepth_, s);
+        bool bound = false;
+        for (const auto& [g, xf] : casters) {
+            if (!p || (g->bany && outside(g->bmin, g->bmax, xf))) continue;
+            for (const MeshChunk& c : g->chunks) {
+                if (!c.vbo || (g->chunks.size() > 1 && c.bany && outside(c.bmin, c.bmax, xf))) continue;
+                for (const Batch& b : c.batches) {
+                    if (b.surfaceKind != 2 || b.transparent || b.mask) continue;
+                    if (!bound) use(p), bound = true;
+                    setMat(dev_, "uMVP", vp * xf);
+                    setMat(dev_, "uModel", xf);
+                    setNormalMatrix(dev_, xf);
+                    dev_.cull(Cull::None);
+                    dev_.frontFace(xf.det3() < 0);
+                    dev_.depthBias(depthBias_[0], depthBias_[1]);
+                    dev_.vertices(c.vbo);
+                    dev_.draw(b.first, b.count);
+                }
+            }
         }
     }
     depthBias_[0] = depthBias_[1] = 1;
@@ -3176,11 +3375,11 @@ bool SceneRenderer::ensureNearShadowMap() {
     return (bool)nearTex_;
 }
 
-void SceneRenderer::renderNearShadowMap(const Casters& casters, const Camera& cam, const Vec3& mn, const Vec3& mx) {
+void SceneRenderer::renderNearShadowMap(const Casters& casters, const Camera& cam, const Vec3& mn, const Vec3& mx, double radius) {
     nearOn_ = false;
     if (!ensureNearShadowMap()) return;
     // The area around the camera, a little ahead of it, in the sun's view.
-    const double R = std::clamp(nearShadowRadius_, 2.0, 500.0);
+    const double R = std::clamp(radius, 2.0, 500.0);
     const Vec3 focus = cam.eye + cam.forward() * (R * 0.45);
     Mat4 view = Mat4::lookAt(Vec3(), -lightDir_, std::fabs(lightDir_.z) > 0.99 ? Vec3(0, 1, 0) : Vec3(0, 0, 1));
     // Snap the centre to whole map texels so the shadows do not shimmer as the camera moves; and to steps of a
@@ -3214,7 +3413,7 @@ void SceneRenderer::renderNearShadowMap(const Casters& casters, const Camera& ca
     nearOn_ = true;
     const uint64_t key = castersKey(casters, nearVP_);
     if (key == nearKey_) return;   // (as it was drawn last)
-    drawShadowCasters(nearTex_, nearMade_, nearVP_, casters);
+    drawShadowCasters(nearTex_, nearMade_, nearVP_, casters, true);
     nearKey_ = key;
 }
 
@@ -3459,12 +3658,15 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
         bool active;
         bool seen = true;   // inside the view (else only a shadow caster)
         float reach = 0;    // detail's: drawn only this near (0: always)
+        Id water = kNone;   // the body of water (func_water instance) it is part of
     };
     std::vector<Placed> placed;
     const Mat4 viewProj = cam.viewProjection();
     for (const PlacedInstance& p : placedInstances(ms))
         if (p.inst != ms.editing) {
             Placed q{p.inst, p.def, p.xf, p.active};
+            if (ms.instances[p.inst].entity.water()) q.water = p.inst;
+            else if (p.root >= 0 && ms.instances[p.root].entity.water()) q.water = p.root;
             const MeshGpu& mg = meshGpu(doc, p.def);
             if (detailReach_ && mg.bany &&
                 (ms.instances[p.inst].entity.detail() || (p.root >= 0 && ms.instances[p.root].entity.detail()))) {
@@ -3518,7 +3720,23 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
         if (any) {
             renderShadowMap(all, mn, mx);
             shadowsOn_ = true;
-            if (softShadows_ || cinematic) renderNearShadowMap(all, cam, mn, mx);
+            if (softShadows_ || cinematic) {
+                renderNearShadowMap(all, cam, mn, mx, nearShadowRadius_);
+            } else {   // (grass cards: their shadows need the near map's fine texels)
+                bool cards = false;
+                for (const auto& [g, xf] : all) {
+                    for (const MeshChunk& c : g->chunks) {
+                        for (const Batch& b : c.batches)
+                            if (b.surfaceKind == 2) {
+                                cards = true;
+                                break;
+                            }
+                        if (cards) break;
+                    }
+                    if (cards) break;
+                }
+                if (cards) renderNearShadowMap(all, cam, mn, mx, kGrassShadowReach);
+            }
         }
     }
     // the depth of what is seen, for ambient occlusion and light rays (before the frame's own pass)
@@ -3533,12 +3751,29 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
     // the light probes (reflections, the light around): the level as it stands, without far detail nor what moves
     if (probeSize_ > 0 && solidStyle && !st.xray && st.faceStyle != RenderStyle::HiddenLine) {
         Casters still{{&activeGpu, Mat4()}};
+        std::vector<WaterBody> waters;
         for (const Placed& p : placed) {
             const EntityProps& e = ms.instances[p.inst].entity;
             if (p.active && p.reach <= 0 && !e.detail() && !e.moves()) still.push_back({&meshGpu(doc, p.def), p.xf});
+            if (!p.active || p.water == kNone) continue;
+            const MeshGpu& g = meshGpu(doc, p.def);
+            if (!g.bany) continue;
+            Vec3 wl(1e300, 1e300, 1e300), wh(-1e300, -1e300, -1e300);
+            for (int k = 0; k < 8; ++k) {
+                const Vec3 c = p.xf.transformPoint(Vec3(k & 1 ? g.bmax.x : g.bmin.x, k & 2 ? g.bmax.y : g.bmin.y, k & 4 ? g.bmax.z : g.bmin.z));
+                wl = Vec3(std::min(wl.x, c.x), std::min(wl.y, c.y), std::min(wl.z, c.z));
+                wh = Vec3(std::max(wh.x, c.x), std::max(wh.y, c.y), std::max(wh.z, c.z));
+            }
+            auto it = std::find_if(waters.begin(), waters.end(), [&](const WaterBody& w) { return w.id == p.water; });
+            if (it == waters.end()) {
+                waters.push_back({p.water, wl, wh, {}});
+                it = waters.end() - 1;
+            }
+            for (int a = 0; a < 3; ++a) it->bmin[a] = std::min(it->bmin[a], wl[a]), it->bmax[a] = std::max(it->bmax[a], wh[a]);
+            it->meshes.push_back({&g, p.xf});
         }
         Vec3 mn, mx;
-        if (sceneBounds(mn, mx)) updateProbes(doc, cam, still, mn, mx);
+        if (sceneBounds(mn, mx)) updateProbes(doc, cam, still, waters, mn, mx);
         if (!probesSettled()) animated_ = true;   // (drawn again, a probe's face a frame, till they are all taken)
     }
     giActive_ = giActive_ && giRays_ > 0;

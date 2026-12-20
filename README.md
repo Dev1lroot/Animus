@@ -14,13 +14,13 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
 
 - **`src/render`** is how a surface is shaded (`render/Shading.h`), one look for both: the GLSL that lights a surface
   (Forma's plain look, and its physically based one with the sky's reflection), the sun and the sky, the scene's
-  lights, Texture Brush paint and what a material's surface makes (tile variation, relief, grass). It also has the
+  lights, Material Brush paint and what a material's surface makes (tile variation, relief, grass). It also has the
   numbers those shaders take (the sun's colour by its height, the lights packed). It makes no GL calls: Forma sets the
   uniforms through Qt, and Spatia through GL 3.3 (over Vulkan). Each keeps its own extras around it (Forma's editor
   styles and ray-traced shadows; Spatia's exposure, fog, baked shadows and skinning).
 
   What a mesh is drawn as is there too (`render/MeshDraw.h`): its faces in triangles, smoothed and textured as Forma
-  lays them out, its Texture Brush paint (painted layers and masks) and what its materials' surfaces make, in batches
+  lays them out, its Material Brush paint (painted layers and masks) and what its materials' surfaces make, in batches
   by material and drawing order. Forma puts them in its chunks' buffers, and Spatia in its models' batches.
 
 - **The GPU** (`render/Gpu.h`): buffers, textures, pipelines and passes, the same calls on Vulkan 1.3 (written for it:
@@ -28,7 +28,7 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
   are OpenGL's GLSL, compiled for Vulkan by glslang. Its test draws on both and reads the pictures back.
 
 - **The scene renderer** (`render/SceneRenderer.h`), on the GPU layer: a model drawn as Forma draws it (its meshes,
-  materials, Texture Brush paint, surfaces, sun shadows, ambient occlusion, sky, lights, antialiasing), from a
+  materials, Material Brush paint, surfaces, sun shadows, ambient occlusion, sky, lights, antialiasing), from a
   `Camera` (`render/Camera.h`: Forma's orbiting camera, or matrices set from outside). Forma's viewport, Game Mode and
   pictures draw with it, on Vulkan or on OpenGL. Spatia draws a Forma level with it too, on Spatia's own Vulkan device
   (`VulkanSetup::shared`): into a picture and its depth that Spatia's frame then takes (`vulkanImage`), so a level

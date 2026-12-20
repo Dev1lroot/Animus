@@ -43,6 +43,83 @@ DrawVertex vertexAt(const Vec3& p, const Vec3& n, const Vec2& uf, const Vec2& ub
     return v;
 }
 
+// The Material Brush's paint over the faces' masks (core/PaintMask.h): a layer for each material on a mask, then the
+// colour painted over them, drawn over the face on its painted tiles (appended to out: by material, then colours)
+void appendMaskLayers(const MeshDrawSource& src, const std::vector<Id>& faces, const std::unordered_map<Id, std::vector<std::array<Id, 3>>>& triIds,
+                      const std::unordered_map<uint64_t, Vec3>& smoothN, std::vector<DrawBatch>& out) {
+    const Mesh& m = *src.mesh;
+    const std::vector<Material>& mats = *src.materials;
+    auto material = [&](Id id) -> const Material* { return id >= 0 && id < (Id)mats.size() ? &mats[id] : nullptr; };
+    auto colorOf = [&](Id mat) {
+        const Material* mm = material(mat);
+        if (!mm) return src.frontColor;
+        Color c = mm->color;
+        c.a = mm->opacity;
+        return c;
+    };
+    std::map<std::pair<Id, int>, DrawBatch> maskGroups;   // (material, page): drawn in material id order
+    std::map<int, DrawBatch> colourGroups;                // by page
+    if (src.placeMask)
+        for (Id f : faces) {
+            const Face& F = m.faces[f];
+            auto ti = triIds.find(f);
+            if (ti == triIds.end()) continue;
+            const auto& tris = ti->second;
+            if (!F.mask || F.mask->tiles.empty() || F.hidden || tris.empty()) continue;
+            const FaceMask& mk = *F.mask;
+            auto normalAt = [&](Id vid) {   // (smooth across soft edges, as the face itself is drawn)
+                auto it = smoothN.find(vertexFaceKey(vid, f));
+                return it != smoothN.end() ? it->second : F.normal;
+            };
+            for (const MaskAtlas::Region& r : src.placeMask(f, mk)) {
+                const float region[4] = {(float)r.base, (float)r.w, (float)r.h, 0};
+                auto putLayer = [&](DrawBatch& b, const Material* ml, const Color& c, const float* sel, const float* below) {
+                    for (const auto& T : tris)
+                        for (int i = 0; i < 3; ++i) {
+                            const Vec3 p = m.pos(T[i]);
+                            DrawVertex v = vertexAt(p, normalAt(T[i]), projectedTexCoord(F, true, p, ml), projectedTexCoord(F, false, p, ml), c, c, 0, 0, 0,
+                                                    0.5f, f, T[i]);
+                            maskCornerTexel(mk, r, p, v.maskUv);
+                            std::copy(sel, sel + 4, v.maskSel);
+                            std::copy(below, below + 4, v.maskBelow);
+                            std::copy(region, region + 4, v.maskRegion);
+                            b.verts.push_back(v);
+                        }
+                };
+                for (int k = 0; k < kMaskSlots; ++k) {
+                    const Id L = mk.mats[k];
+                    if (L < 0 || !r.has[k]) continue;
+                    const Material* ml = material(L);
+                    if (ml && ml->surfaceOnly) continue;   // (what its surface makes, never a colour over the face)
+                    DrawBatch& e = maskGroups[{L, r.page}];
+                    const bool tex = ml && ml->hasTexture(), adv = ml && ml->advanced();
+                    e.matFront = e.matBack = (tex || adv) ? L : kNone;
+                    e.texFront = e.texBack = tex;
+                    e.advFront = e.advBack = adv;
+                    e.paint = e.mask = true;
+                    e.maskPage = r.page;
+                    e.phase = 4;
+                    float sel[4] = {0, 0, 0, 0}, below[4] = {0, 0, 0, 0};
+                    sel[k] = 1;
+                    for (int j = 0; j < kMaskSlots; ++j) below[j] = mk.mats[j] >= 0 && mk.mats[j] <= L ? 1.0f : 0.0f;
+                    putLayer(e, ml, colorOf(L), sel, below);
+                }
+                if (r.colour) {
+                    DrawBatch& e = colourGroups[r.page];
+                    e.paint = e.mask = e.maskColour = true;
+                    e.maskPage = r.page;
+                    e.phase = 4;
+                    const float sel[4] = {0, 0, 0, 0}, below[4] = {-1, 0, 0, 0};
+                    putLayer(e, nullptr, Color(1, 1, 1, 1), sel, below);
+                }
+            }
+        }
+    for (auto& [k, en] : maskGroups)
+        if (!en.verts.empty()) out.push_back(std::move(en));
+    for (auto& [k, en] : colourGroups)
+        if (!en.verts.empty()) out.push_back(std::move(en));
+}
+
 } // namespace
 
 MeshDraw buildMeshDraw(const MeshDrawSource& src) {
@@ -239,64 +316,6 @@ MeshDraw buildMeshDraw(const MeshDrawSource& src, const std::vector<Id>& faceLis
         }
     }
 
-    // the Texture Brush's paint over the faces' masks (core/PaintMask.h): a layer for each material on a mask, then
-    // the colour painted over them, drawn over the face on its painted tiles
-    std::map<std::pair<Id, int>, DrawBatch> maskGroups;   // (material, page): drawn in material id order
-    std::map<int, DrawBatch> colourGroups;                // by page
-    if (!heat && src.placeMask)
-        for (Id f : faces) {
-            const Face& F = m.faces[f];
-            const auto& tris = triIds[f];
-            if (!F.mask || F.mask->tiles.empty() || F.hidden || tris.empty()) continue;
-            const FaceMask& mk = *F.mask;
-            auto normalAt = [&](Id vid) {   // (smooth across soft edges, as the face itself is drawn)
-                auto it = smoothN.find(vertexFaceKey(vid, f));
-                return it != smoothN.end() ? it->second : F.normal;
-            };
-            for (const MaskAtlas::Region& r : src.placeMask(f, mk)) {
-                const float region[4] = {(float)r.base, (float)r.w, (float)r.h, 0};
-                auto putLayer = [&](DrawBatch& b, const Material* ml, const Color& c, const float* sel, const float* below) {
-                    for (const auto& T : tris)
-                        for (int i = 0; i < 3; ++i) {
-                            const Vec3 p = m.pos(T[i]);
-                            DrawVertex v = vertexAt(p, normalAt(T[i]), projectedTexCoord(F, true, p, ml), projectedTexCoord(F, false, p, ml), c, c, 0, 0, 0,
-                                                    0.5f, f, T[i]);
-                            maskCornerTexel(mk, r, p, v.maskUv);
-                            std::copy(sel, sel + 4, v.maskSel);
-                            std::copy(below, below + 4, v.maskBelow);
-                            std::copy(region, region + 4, v.maskRegion);
-                            b.verts.push_back(v);
-                        }
-                };
-                for (int k = 0; k < kMaskSlots; ++k) {
-                    const Id L = mk.mats[k];
-                    if (L < 0 || !r.has[k]) continue;
-                    const Material* ml = material(L);
-                    if (ml && ml->surfaceOnly) continue;   // (what its surface makes, never a colour over the face)
-                    DrawBatch& e = maskGroups[{L, r.page}];
-                    const bool tex = ml && ml->hasTexture(), adv = ml && ml->advanced();
-                    e.matFront = e.matBack = (tex || adv) ? L : kNone;
-                    e.texFront = e.texBack = tex;
-                    e.advFront = e.advBack = adv;
-                    e.paint = e.mask = true;
-                    e.maskPage = r.page;
-                    e.phase = 4;
-                    float sel[4] = {0, 0, 0, 0}, below[4] = {0, 0, 0, 0};
-                    sel[k] = 1;
-                    for (int j = 0; j < kMaskSlots; ++j) below[j] = mk.mats[j] >= 0 && mk.mats[j] <= L ? 1.0f : 0.0f;
-                    putLayer(e, ml, colorOf(L, true), sel, below);
-                }
-                if (r.colour) {
-                    DrawBatch& e = colourGroups[r.page];
-                    e.paint = e.mask = e.maskColour = true;
-                    e.maskPage = r.page;
-                    e.phase = 4;
-                    const float sel[4] = {0, 0, 0, 0}, below[4] = {-1, 0, 0, 0};
-                    putLayer(e, nullptr, Color(1, 1, 1, 1), sel, below);
-                }
-            }
-        }
-
     // opaque first (with the things on the surfaces), the surfaces' layers, painted layers over them, transparent
     // last; then the masks' layers
     auto push = [&](DrawBatch& b) {
@@ -310,8 +329,23 @@ MeshDraw buildMeshDraw(const MeshDrawSource& src, const std::vector<Id>& faceLis
     for (auto& [k, en] : paintGroups) push(en);
     for (auto& [k, en] : groups)
         if (en.transparent) push(en);
-    for (auto& [k, en] : maskGroups) push(en);
-    for (auto& [k, en] : colourGroups) push(en);
+    if (!heat) appendMaskLayers(src, faces, triIds, smoothN, out.batches);
+    return out;
+}
+
+MeshDraw buildMaskDraw(const MeshDrawSource& src, const std::vector<Id>& faceList, const std::vector<Id>& aroundIn) {
+    MeshDraw out;
+    if (!src.mesh || !src.materials || src.heat || !src.placeMask) return out;
+    const Mesh& m = *src.mesh;
+    // (only the faces with paint: their triangles, and their corners' normals as the faces have them)
+    std::vector<Id> faces;
+    for (Id f : faceList)
+        if (f >= 0 && f < (Id)m.faces.size() && m.faces[f].alive && m.faces[f].mask && !m.faces[f].mask->tiles.empty()) faces.push_back(f);
+    if (faces.empty()) return out;
+    std::unordered_map<Id, std::vector<std::array<Id, 3>>> triIds;
+    for (Id f : faces) triIds[f] = faceTriangles(m, f);
+    const std::unordered_map<uint64_t, Vec3> smoothN = smoothVertexNormals(m, faces, aroundIn.empty() ? faces : aroundIn);
+    appendMaskLayers(src, faces, triIds, smoothN, out.batches);
     return out;
 }
 

@@ -264,6 +264,26 @@ const char* primitiveName(PrimitiveKind k) {
     return "Primitive";
 }
 
+double polygonEdge(int sides, double radius) { return sides >= 3 ? 2 * radius * std::sin(kPi / sides) : 0; }
+double polygonRadius(int sides, double edge) { return sides >= 3 ? edge / (2 * std::sin(kPi / sides)) : 0; }
+
+double primitiveEdgePerRadius(const PrimitiveParams& p) {
+    switch (p.kind) {
+    case PrimitiveKind::Tetrahedron: return 4 / std::sqrt(6.0);                      // R = a sqrt(6) / 4
+    case PrimitiveKind::Octahedron: return std::sqrt(2.0);                           // R = a / sqrt(2)
+    case PrimitiveKind::Dodecahedron: return 4 / (std::sqrt(3.0) * (1 + std::sqrt(5.0))); // R = a sqrt(3) (1 + sqrt(5)) / 4
+    case PrimitiveKind::Icosahedron: return 1 / std::sin(2 * kPi / 5);               // R = a sin(2 pi / 5)
+    case PrimitiveKind::Cylinder:
+    case PrimitiveKind::Cone: return polygonEdge(p.segments, 1);
+    default: return 0;
+    }
+}
+
+double primitiveRadiusForEdge(const PrimitiveParams& p, double edge) {
+    const double k = primitiveEdgePerRadius(p);
+    return k > 0 ? edge / k : edge;
+}
+
 PrimitiveFields primitiveFields(PrimitiveKind k) {
     PrimitiveFields f;
     switch (k) {

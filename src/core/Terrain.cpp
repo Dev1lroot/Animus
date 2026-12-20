@@ -233,16 +233,18 @@ void TerrainStroke::startStep(Mesh& m) {
     sync(m);
     m.beginLocalChange();
     changed_ = topology_ = false;
+    masksOnly_ = mode_ == TerrainMode::Paint;   // (until a vertex changes)
     dmn_ = Vec3(1e300, 1e300, 1e300);
     dmx_ = -dmn_;
 }
 
 void TerrainStroke::endStep(Mesh& m) {
-    if (changed_) m.endLocalChange(dmn_, dmx_, topology_);
+    if (changed_) m.endLocalChange(dmn_, dmx_, topology_, masksOnly_);
     syncedRevision_ = m.revision;
 }
 
 void TerrainStroke::grow(const Vec3& p) {
+    masksOnly_ = false;   // (a vertex moved, painted or added)
     dmn_ = Vec3(std::min(dmn_.x, p.x), std::min(dmn_.y, p.y), std::min(dmn_.z, p.z));
     dmx_ = Vec3(std::max(dmx_.x, p.x), std::max(dmx_.y, p.y), std::max(dmx_.z, p.z));
     changed_ = true;
@@ -456,7 +458,7 @@ void TerrainStroke::refineEdge(Mesh& m, Id e, int depth) {
 }
 
 void TerrainStroke::refine(Mesh& m, const Vec3& c, Id forceFace) {
-    // The Texture Brush paints pictures over the faces (PaintMask.h): it never makes them finer.
+    // The Material Brush paints pictures over the faces (PaintMask.h): it never makes them finer.
     if (mode_ == TerrainMode::Paint) return;
     const double R = brush_.radius;
 

@@ -18,11 +18,15 @@ uint64_t nextMeshRevision() {
     return ++counter;
 }
 
-void Mesh::endLocalChange(const Vec3& mn, const Vec3& mx, bool topology) {
+void Mesh::endLocalChange(const Vec3& mn, const Vec3& mx, bool topology, bool masksOnly) {
     if (topology) adjDirty_ = true;
+    // (masks only, and nothing else changed it since beginLocalChange: its shape stays the one it had)
+    const bool keepsShape = masksOnly && !topology && localFrom_ == revision;
+    const uint64_t shape = shapeRevision();
     revision = nextMeshRevision();
+    if (keepsShape) masksRevision_ = revision, shapeRevision_ = shape;
     if (localChanges_.size() >= 64) localChanges_.erase(localChanges_.begin(), localChanges_.begin() + 32);
-    localChanges_.push_back({localFrom_, revision, mn, mx});
+    localChanges_.push_back({localFrom_, revision, mn, mx, masksOnly && !topology});
 }
 
 namespace {

@@ -8,6 +8,7 @@
 #include "Timeline.h"
 #include "Units.h"
 
+#include <cmath>
 #include <functional>
 #include <set>
 #include <memory>
@@ -163,7 +164,7 @@ struct ModelState {
     std::string extra;
     // The loose top-level geometry is locked (Hierarchy): seen, but selection passes it by.
     bool geometryLocked = false;
-    // Texels a metre of Texture Brush paint on a face painted for the first time (PaintMask.h; Model Info).
+    // Texels a metre of Material Brush paint on a face painted for the first time (PaintMask.h; Model Info).
     double maskDensity = kMaskDensity;
     // Its baked shadows (Bake.h), if baked: kept as baked (not undone), saved while they still fit the geometry
     std::shared_ptr<const BakeData> bake;
@@ -237,8 +238,15 @@ struct RenderStyle {
         return {std::sin(az) * std::cos(alt), std::cos(az) * std::cos(alt), std::sin(alt)};
     }
     Color background = Color::rgb8(255, 255, 255);
-    Color skyColor = Color::rgb8(166, 205, 236);
-    Color horizonColor = Color::rgb8(222, 234, 244);
+    Color skyColor = defaultSkyColor();
+    Color horizonColor = Color::rgb8(196, 220, 243);
+    // The sky's colour before it was made deeper (166, 205, 236): a file that kept it kept the default of its time,
+    // and is read as having today's.
+    static Color defaultSkyColor() { return Color::rgb8(98, 160, 232); }
+    static bool formerDefaultSky(const Color& c) {
+        auto near = [](float a, int b) { return std::abs(a * 255.0f - float(b)) < 0.6f; };
+        return near(c.r, 166) && near(c.g, 205) && near(c.b, 236);
+    }
     Color groundColor = Color::rgb8(206, 202, 190);
     Color edgeColor = Color::rgb8(0, 0, 0);
     Color frontColor = defaultFrontColor();

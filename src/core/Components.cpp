@@ -500,7 +500,7 @@ ModelState extractSelection(const ModelState& st, const Selection& sel) {
     };
     for (Face* fp : clipFaces)
         for (FaceSide* s : {&fp->front, &fp->back}) mapMaterial(s->material);
-    // Textures painted with the Texture Brush.
+    // Textures painted with the Material Brush.
     std::vector<Mesh*> clipMeshes = {&m};
     for (ComponentDef& d : clip.defs) clipMeshes.push_back(&d.mesh);
     for (Mesh* cm : clipMeshes)

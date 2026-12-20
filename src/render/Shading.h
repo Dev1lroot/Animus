@@ -7,7 +7,7 @@
 // A fragment shader is put together from these chunks, in this order:
 //   glslEnvironment() the sun and the sky's uniforms (Environment, below)
 //   glslSurface()   the Surface and Vertex structs, srf_* and mt_tex(): what a material's own shader may call
-//   glslMask()      Texture Brush paint (core/PaintMask.h): maskPaint()
+//   glslMask()      Material Brush paint (core/PaintMask.h): maskPaint()
 //   glslLights()    the scene's lights: lightAt()
 //   (the program's own) bool an_shadowed(); float an_sunShadow(vec3 p, vec3 n); float an_lightShadow(int i, vec3 p, vec3 n)
 //   glslShade()     srf_finish() (what a material's surface makes of it), an_plainLit(), an_shadePbr()
@@ -30,6 +30,8 @@ namespace shading {
 
 const char* glslEnvironment();
 const char* glslSurface();
+// srf_hash, srf_hash2 and srf_blades alone (in glslSurface too): a grass card's blades, for its shadow
+const char* glslBlades();
 const char* glslMask();
 const char* glslLights();
 const char* glslProbes();   // light probes (the scene renderer's): an_probeAmbient(), an_probeSpecular()

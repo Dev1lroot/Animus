@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 // What a mesh's faces are drawn as, before the GPU: Forma's and Spatia's alike. Its faces in triangles, smoothed
-// across soft and smooth edges, textured as Forma lays them out, in their materials' colours; the Texture Brush's
+// across soft and smooth edges, textured as Forma lays them out, in their materials' colours; the Material Brush's
 // paint over them (painted layers and the masks' layers); what the materials' surfaces make (relief, grass layers,
 // grass cards, strewn things). No GL calls: each program puts the vertices in its own buffers (Forma: Z up as they
 // are; Spatia: Y up, by material) and draws them with the shared shading (render/Shading.h).
@@ -42,7 +42,7 @@ struct DrawBatch {
     bool texFront = false, texBack = false; // its material has a picture
     bool advFront = false, advBack = false; // that side is physically based (Material::advanced)
     bool transparent = false;
-    bool paint = false;      // a Texture Brush layer, blended over the faces below
+    bool paint = false;      // a Material Brush layer, blended over the faces below
     bool shell = false;      // a surface's layers or grass cards: alpha tested, cast no shadow
     // what a surface made of it (a world's level of detail goes by it: SceneRenderer::setDetailReach): 0 none,
     // 1 its layers (the colour seen from afar: always drawn), 2 grass cards, 3 strewn things
@@ -81,5 +81,8 @@ struct MeshDraw {
 MeshDraw buildMeshDraw(const MeshDrawSource& src, const std::vector<Id>& faces, const std::vector<Id>& around = {});
 // every live face of the mesh
 MeshDraw buildMeshDraw(const MeshDrawSource& src);
+// Only the masks' layers of faces (those with paint), as buildMeshDraw makes them: what a Material Brush stroke changes
+// (Mesh::LocalChange::masksOnly), made again without the faces under them. faceTris is left empty.
+MeshDraw buildMaskDraw(const MeshDrawSource& src, const std::vector<Id>& faces, const std::vector<Id>& around = {});
 
 } // namespace animus

@@ -5,11 +5,45 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 
 namespace animus::shading {
 
-const char* glslSurface() {
+const char* glslBlades() {
     return R"(
+float srf_hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 srf_hash2(vec2 p) { return vec2(srf_hash(p), srf_hash(p + vec2(17.31, 5.17))); }
+// a grass card's blades (part 3): s across it 0 .. 1, t up it 0 .. 1, its own seed. 1 on a blade (shade: that
+// blade's own brightness), 0 between them. 36 blades, three rooted in each twelfth of the card: only those whose
+// roots are near enough to bend over s are looked at.
+float srf_blades(float s, float t, float seed, out float shade) {
+    float hit = 0.0;
+    shade = 1.0;
+    float px = fwidth(s) * 0.6;   // (a blade never thinner than about a pixel: far off they would vanish, not thin out)
+    const float cells = 12.0;
+    float at = (s - 0.04) / 0.92 * cells;
+    int reach = int(min(ceil((0.13 + max(px, 0.0085)) / 0.92 * cells), 6.0));
+    int c0 = int(clamp(floor(at), 0.0, cells - 1.0));
+    for (int c = max(c0 - reach, 0); c <= min(c0 + reach, int(cells) - 1); ++c) {
+        for (int j = 0; j < 3; ++j) {
+            float k = float(c * 3 + j);
+            vec2 h = srf_hash2(vec2(k * 1.618 + seed * 113.7, seed * 71.3 - k * 0.37));
+            float h3 = srf_hash(vec2(k * 7.13 + seed * 29.1, 3.7));
+            float top = 0.35 + 0.65 * h.y;
+            if (t > top) continue;
+            float q = t / top;
+            float x = 0.04 + 0.92 * (float(c) + h.x) / cells + (h3 - 0.5) * 0.25 * q * q;   // its root, bending to one side
+            float w = max(0.0075 * pow(1.0 - q, 0.6) + 0.001, px * (1.0 - q * 0.5));              // wide at its root, to a point
+            if (abs(s - x) < w) { hit = 1.0; shade = mix(0.85, 1.3, h3) * mix(1.0, 0.85, step(0.5, fract(h.x * 7.0)) * (1.0 - abs(s - x) / w)); }
+        }
+    }
+    return hit;
+}
+)";
+}
+
+const char* glslSurface() {
+    static const std::string src = std::string(R"(
 // What a material's own shader fills in (surface(inout Surface s)), and what its displace() gets (core/Material.h).
 struct Surface {
     vec3 albedo;     // linear colour
@@ -31,26 +65,11 @@ struct Vertex { vec3 position; vec3 normal; vec2 uv; float pinned; };
 // mt_tex() samples a map with the material's variation (its tiles shifted at random, blended so no seam shows and its
 // contrast kept); srf_hash and srf_noise are random numbers.
 uniform vec4 uVary;   // tiles shifted (1), their seed, colour variation 0 .. 1, its patches' size in tiles
-float srf_hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
-vec2 srf_hash2(vec2 p) { return vec2(srf_hash(p), srf_hash(p + vec2(17.31, 5.17))); }
-// a grass card's blades (part 3): s across it 0 .. 1, t up it 0 .. 1, its own seed. 1 on a blade (shade: that
-// blade's own brightness), 0 between them
-float srf_blades(float s, float t, float seed, out float shade) {
-    float hit = 0.0;
-    shade = 1.0;
-    float px = fwidth(s) * 0.6;   // (a blade never thinner than about a pixel: far off they would vanish, not thin out)
-    for (int k = 0; k < 36; ++k) {
-        vec2 h = srf_hash2(vec2(float(k) * 1.618 + seed * 113.7, seed * 71.3 - float(k) * 0.37));
-        float h3 = srf_hash(vec2(float(k) * 7.13 + seed * 29.1, 3.7));
-        float top = 0.35 + 0.65 * h.y;
-        if (t > top) continue;
-        float q = t / top;
-        float x = 0.04 + 0.92 * h.x + (h3 - 0.5) * 0.25 * q * q;   // its root, and bending over to one side
-        float w = max(0.0075 * pow(1.0 - q, 0.6) + 0.001, px * (1.0 - q * 0.5));              // wide at its root, to a point
-        if (abs(s - x) < w) { hit = 1.0; shade = mix(0.85, 1.3, h3) * mix(1.0, 0.85, step(0.5, fract(h.x * 7.0)) * (1.0 - abs(s - x) / w)); }
-    }
-    return hit;
-}
+)") + glslBlades() + R"(// How much of a material's texture a pixel takes in at uv (in its tiles: 1, a whole tile; the mip level it is drawn
+// from follows). mt_detail: 1 where the fine detail of its maps (normal, occlusion) shows, fading to 0 once a pixel
+// takes in a quarter of a tile (they are drawn from a few texels of the whole map then: past that they are left out).
+float mt_footprint(vec2 uv) { vec2 dx = dFdx(uv), dy = dFdy(uv); return sqrt(max(dot(dx, dx), dot(dy, dy))); }
+float mt_detail(vec2 uv) { return 1.0 - smoothstep(0.125, 0.25, mt_footprint(uv)); }
 float srf_noise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
@@ -59,6 +78,8 @@ float srf_noise(vec2 p) {
 vec4 mt_tex(sampler2D t, vec2 uv) {
     if (uVary.x < 0.5) return texture(t, uv);
     vec2 dx = dFdx(uv), dy = dFdy(uv);
+    // (a pixel over a whole tile of it or more: what the blend below gives is its last mip level, its mean, as it is)
+    if (max(dot(dx, dx), dot(dy, dy)) >= 1.0) return textureLod(t, uv, 12.0);
     vec2 g = uv - 0.5, i = floor(g), f = smoothstep(0.2, 0.8, g - i);
     vec2 sd = vec2(uVary.y, uVary.y * 1.7);
     vec4 c00 = textureGrad(t, uv + srf_hash2(i + sd), dx, dy);
@@ -71,17 +92,19 @@ vec4 mt_tex(sampler2D t, vec2 uv) {
     return clamp(mean + (c - mean) * mix(1.0, inversesqrt(dot(w, w)), 0.75), 0.0, 1.0);
 }
 )";
+    return src.c_str();
 }
 
 const char* glslMask() {
     return R"(
-// Texture Brush paint (core/PaintMask.h): a layer drawn over a face's painted tiles shows its material as much as the
+// Material Brush paint (core/PaintMask.h): a layer drawn over a face's painted tiles shows its material as much as the
 // mask says (over the materials below it, in id order, as maskLayerAlpha), or the colour painted over them.
 // uv: the texel on the face's mask (from its tiles' box); region: where its tiles are in the index (first, tiles
 // across, down); sel: the channel that is this layer's material; below: those that hold materials up to it (x < 0:
 // the layer is the colour painted over them).
 uniform bool uMask;
 uniform sampler2D uMaskTex;     // the page: its cover for a material's layer, its colour for the colour's
+uniform bool uMaskOne;          // (a page of one slot, a byte a texel: its texels are the layer's own channel)
 uniform sampler2D uMaskIndex;   // the tiles' cells on it
 const float kMaskTileF = 64.0, kMaskCellF = 66.0, kMaskPageF = 2112.0;
 vec4 maskTexel(vec2 uv, vec4 region) {
@@ -99,6 +122,7 @@ vec4 maskPaint(vec4 c, vec2 uv, vec4 region, vec4 sel, vec4 below) {
     if (!uMask) return c;
     vec4 m = maskTexel(uv, region);
     if (below.x < -0.5) return vec4(m.rgb, c.a * m.a);
+    if (uMaskOne) m = sel * m.r;
     float cum = dot(m, below) + max(0.0, 1.0 - (m.r + m.g + m.b + m.a));
     return vec4(c.rgb, c.a * (cum > 1e-4 ? dot(m, sel) / cum : 0.0));
 }
@@ -145,7 +169,7 @@ const char* glslProbes() {
 // (octahedral), each kept as kProbeLevels layers of uProbes: reflections at roughness 0, 0.2 .. 1, then the light
 // falling on a face (diffuse). Layer 0's: the sky alone; a probe for each square of the level near the eye after it
 // (uProbePos: where it was taken, w its first layer; uProbeMin, uProbeMax: the box it serves, reflections corrected
-// to it). Only the scene renderer's shaders have them (its faces: AN_PROBES).
+// to it, but for its height: their w's, the level's. A body of water's probe serves only it, and comes first). Only the scene renderer's shaders have them (its faces: AN_PROBES).
 vec2 an_octEncode(vec3 v) {
     v /= abs(v.x) + abs(v.y) + abs(v.z);
     if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
@@ -166,7 +190,7 @@ uniform vec4 uProbePos[16]; uniform vec4 uProbeMin[16]; uniform vec4 uProbeMax[1
 float an_probeAt(vec3 p, out vec3 at, out vec3 bmin, out vec3 bmax) {
     for (int i = 0; i < uProbeCount; ++i)
         if (all(greaterThanEqual(p, uProbeMin[i].xyz)) && all(lessThanEqual(p, uProbeMax[i].xyz))) {
-            at = uProbePos[i].xyz, bmin = uProbeMin[i].xyz, bmax = uProbeMax[i].xyz;
+            at = uProbePos[i].xyz, bmin = vec3(uProbeMin[i].xy, uProbeMin[i].w), bmax = vec3(uProbeMax[i].xy, uProbeMax[i].w);
             return uProbePos[i].w;
         }
     return 0.0;
@@ -453,7 +477,7 @@ vec3 an_skyColor(vec3 dir) {
         float halo = pow(max(k, 0.0), 900.0) * 0.45 + pow(max(k, 0.0), 40.0) * 0.14;
         c += uSunColor * halo;
         float disc = smoothstep(0.99975, 0.99985, k);
-        c = mix(c, vec3(1.0, 1.0, 0.97), disc * step(0.001, uLight.z + 0.03));
+        c = mix(c, vec3(1.0, 0.97, 0.84), disc * step(0.001, uLight.z + 0.03));
     } else {
         c *= mix(0.85, 1.05, clamp(uLight.z * 1.5, 0.0, 1.0));
     }
@@ -475,7 +499,7 @@ Environment environment(bool sunOn, const Vec3& sun, double intensity, const Col
         const double above = std::clamp((h + 0.02) / 0.12, 0.0, 1.0);
         const double high = std::clamp(h / 0.35, 0.0, 1.0);
         const double I = std::max(intensity, 0.0);
-        const Vec3 warm(1.0, 0.55, 0.28), white(1.0, 0.96, 0.86);
+        const Vec3 warm(1.0, 0.55, 0.28), white(1.0, 0.93, 0.74);   // (low: orange; high: a warm yellow)
         e.sunColor = lerp(warm, white, high) * (0.62 * I * above * above * (3 - 2 * above));
         e.daylight = std::clamp((h + 0.12) / 0.45, 0.0, 1.0);
         const double amb = 0.22 + 0.78 * e.daylight;

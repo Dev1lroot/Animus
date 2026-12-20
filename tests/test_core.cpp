@@ -14,6 +14,7 @@
 #include "core/MechParts.h"
 #include "core/Primitives.h"
 #include "core/RoundCorners.h"
+#include "core/Rotors.h"
 #include "core/GearNotch.h"
 #include "core/ScrewThread.h"
 #include "core/Slicer.h"
@@ -77,6 +78,36 @@ static void test(const char* name, const std::function<void()>& fn) {
 }
 
 int main() {
+    test("primitives sized by an edge", [] {
+        // Every edge of a Platonic solid, and the base edges of a cylinder or cone, come out as long as asked.
+        for (PrimitiveKind k : {PrimitiveKind::Tetrahedron, PrimitiveKind::Octahedron, PrimitiveKind::Dodecahedron,
+                                PrimitiveKind::Icosahedron, PrimitiveKind::Cylinder, PrimitiveKind::Cone}) {
+            for (int sides : {5, 6, 7}) {
+                PrimitiveParams p;
+                p.kind = k;
+                p.segments = sides;
+                p.smooth = false;
+                p.radius = primitiveRadiusForEdge(p, 0.3);
+                Mesh m;
+                CHECK(buildPrimitive(p, m));
+                int n = 0;
+                for (const Edge& e : m.edges) {
+                    if (!e.alive) continue;
+                    const Vec3 a = m.pos(e.v[0]), b = m.pos(e.v[1]);
+                    const bool base = std::fabs(a.z) < 1e-9 && std::fabs(b.z) < 1e-9;
+                    if (k >= PrimitiveKind::Tetrahedron || base) {
+                        CHECK(std::fabs((b - a).length() - 0.3) < 1e-9);
+                        ++n;
+                    }
+                }
+                CHECK(n >= std::min(sides, 6));
+            }
+        }
+        // A hexagon's edge is its radius; a pentagon's is not.
+        CHECK(std::fabs(polygonEdge(6, 1.0) - 1.0) < 1e-12);
+        CHECK(std::fabs(polygonRadius(5, 1.0) - 0.8506508083520399) < 1e-12);
+        CHECK(std::fabs(polygonEdge(5, polygonRadius(5, 0.25)) - 0.25) < 1e-12);
+    });
     test("triangulate square with hole", [] {
         std::vector<std::vector<Vec2>> loops = {
             {{0, 0}, {4, 0}, {4, 4}, {0, 4}},
@@ -1612,7 +1643,7 @@ int main() {
         CHECK(maxSeam(m) < 1e-9);
     });
 
-    test("texture brush: paint weights mix and erase", [] {
+    test("material brush: paint weights mix and erase", [] {
         Vertex v;
         paintVertex(v, 3, 0.5);
         CHECK(v.paint.size() == 1 && std::fabs(v.paint[0].weight - 0.5f) < 1e-6);
@@ -1626,13 +1657,14 @@ int main() {
         CHECK(v.paint.empty());
     });
 
-    test("texture brush: masks laid out for drawing find each tile's texels through the index", [] {
+    test("material brush: masks laid out for drawing find each tile's texels through the index", [] {
         FaceMask mk;
         mk.u = Vec3(1, 0, 0) * 100, mk.v = Vec3(0, 1, 0) * 100;
         mk.mats[0] = 3;
         auto tile = [&](int x, int y, uint8_t v) {
             auto t = std::make_shared<MaskTile>();
-            for (size_t i = 0; i < t->cover.size(); i += 4) t->cover[i] = v;
+            std::fill_n(t->slotWritable(0), kMaskTexels, v);
+            t->summarize();
             mk.tiles[{x, y}] = t;
         };
         tile(-1, 0, 50), tile(2, 1, 200);   // (apart: a box of 4 x 2 with gaps)
@@ -1641,9 +1673,11 @@ int main() {
         other.tiles.erase({2, 1});
         atlas.add(other);   // (another face first: its run and its cell before)
         const auto regions = atlas.add(mk);
-        CHECK(regions.size() == 1 && atlas.cover.size() == 1 && atlas.cells == 3);
+        // (one material: a page of a byte a texel, no colour page)
+        CHECK(regions.size() == 1 && atlas.pages.size() == 1 && atlas.pages[0].one && atlas.pages[0].color.empty() && atlas.filled[1] == 3);
+        CHECK(atlas.pages[0].cover.size() == size_t(kMaskPageSize) * kMaskPageSize);
         const MaskAtlas::Region& r = regions[0];
-        CHECK(r.base == 1 && r.w == 4 && r.h == 2 && r.x0 == -1 && r.y0 == 0 && r.has[0] && !r.has[1] && !r.colour);
+        CHECK(r.base == 1 && r.w == 4 && r.h == 2 && r.x0 == -1 && r.y0 == 0 && r.has[0] && !r.has[1] && !r.colour && r.one);
         CHECK(atlas.used == 9 && atlas.indexRows() == 1);
         // a point on the tile (2, 1): its texel from the box's corner, through the index to its cell, on the page
         const Vec3 p((2 * kMaskTile + 10.5) / 100, (kMaskTile + 20.5) / 100, 0);
@@ -1654,12 +1688,91 @@ int main() {
         const uint8_t* e = atlas.index.data() + size_t(r.base + ty * r.w + tx) * 4;
         CHECK(e[3] == 255);
         const int px = e[0] * kMaskCell + 1 + int(t[0] - tx * kMaskTile), py = e[1] * kMaskCell + 1 + int(t[1] - ty * kMaskTile);
-        CHECK(atlas.cover[0][(size_t(py) * kMaskPageSize + px) * 4] == 200);
+        CHECK(atlas.pages[0].cover[size_t(py) * kMaskPageSize + px] == 200);
         const uint8_t* gap = atlas.index.data() + size_t(r.base + 0 * r.w + 1) * 4;   // (tile (0, 0): none)
         CHECK(gap[3] == 0);
+
+        // a face of two materials and a colour: a page of four (RGBA), and a colour page beside it
+        FaceMask two = mk;
+        two.mats[1] = 5;
+        {
+            auto t = std::make_shared<MaskTile>(*two.tiles.at({2, 1}));
+            std::fill_n(t->slotWritable(1), kMaskTexels, uint8_t(30));
+            std::fill_n(t->colorWritable(), kMaskTileBytes, uint8_t(90));
+            t->summarize();
+            two.tiles[{2, 1}] = t;
+        }
+        CHECK(maskOneSlot(mk) == 0 && maskOneSlot(two) == -1);
+        const auto r2 = atlas.add(two);
+        CHECK(r2.size() == 1 && atlas.pages.size() == 2 && !atlas.pages[1].one && !r2[0].one && r2[0].has[0] && r2[0].has[1] && r2[0].colour);
+        CHECK(atlas.pages[1].cover.size() == size_t(kMaskPageSize) * kMaskPageSize * 4 && !atlas.pages[1].color.empty());
+        CHECK(atlas.filled[0] == 2 && atlas.filled[1] == 3);   // (the one-slot page goes on being filled by its own kind)
+        // its tile (2, 1) on the page: both slots' channels, and the colour
+        const uint8_t* e2 = atlas.index.data() + size_t(r2[0].base + 1 * r2[0].w + 3) * 4;
+        const size_t at2 = (size_t(e2[1] * kMaskCell + 1 + 20) * kMaskPageSize + size_t(e2[0] * kMaskCell + 1 + 10)) * 4;
+        CHECK(e2[3] == 255 && atlas.pages[1].cover[at2] == 200 && atlas.pages[1].cover[at2 + 1] == 30 && atlas.pages[1].color[at2 + 3] == 90);
     });
 
-    test("texture brush: paints a picture over one big face, finer than the face, and adds nothing", [] {
+    test("material brush: a mask as a file keeps it, read back the same; empty tiles and what is past the budget left out", [] {
+        FaceMask mk;
+        mk.origin = Vec3(0.25, -1, 2);
+        mk.u = Vec3(1, 0, 0) * kMaskDensity, mk.v = Vec3(0, 1, 0) * kMaskDensity;
+        mk.mats = {2, 7, -1, -1};
+        int made = 0;
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 13; ++x) {   // (39 tiles: a picture two rows of 32 deep)
+                auto t = std::make_shared<MaskTile>();
+                uint8_t* p = t->slotWritable((x + y) % 2);
+                for (size_t i = 0; i < kMaskTexels; ++i) p[i] = uint8_t((i * 7 + size_t(x) * 13 + size_t(y)) % 200 + 1);
+                if (x == 4) std::fill_n(t->colorWritable(), kMaskTileBytes, uint8_t(x * 11));
+                t->summarize();
+                mk.tiles[{x - 6, y - 1}] = t;
+                ++made;
+            }
+        int w, h;
+        const auto pic = maskPicture(mk, 0, w, h);
+        CHECK(maskPictureCount(mk.tiles.size()) == 1 && w == kMaskTile * 32 && h == 2 * kMaskTile * 2 && pic.size() == size_t(w) * h * 4);
+        std::vector<MaskTileKey> keys;
+        for (const auto& [k, t] : mk.tiles) keys.push_back(k);
+        for (int i = 0; i < 30; ++i) keys.push_back({100 + i, 100});   // (more keys than the picture has: it is the wrong size)
+        auto bad = maskFromFrame(mk.origin, mk.u, mk.v, {2, 7, -1, -1});
+        CHECK(bad && !readMaskPicture(*bad, keys, 0, pic.data(), w, h, size_t(w) * 4) && bad->tiles.empty());
+        keys.resize(mk.tiles.size());
+        keys[3] = kNoMaskKey;   // (a key the file got wrong: that tile skipped)
+        auto back = maskFromFrame(mk.origin, mk.u, mk.v, {2, 7, -1, -1}, 5);
+        CHECK(back && back->mats[0] == 2 && back->mats[1] == -1);   // (material 7: past the model's 5)
+        CHECK(readMaskPicture(*back, keys, 0, pic.data(), w, h, size_t(w) * 4));
+        CHECK(back->tiles.size() == mk.tiles.size() - 1);
+        bool same = true;
+        for (const auto& [k, t] : back->tiles) {
+            const MaskTile& o = *mk.tiles.at(k);
+            for (int s = 0; s < kMaskSlots; ++s) same = same && t->planes[s] == o.planes[s];
+            same = same && t->color == o.color && t->has == o.has;
+        }
+        CHECK(same);
+        CHECK(!maskFromFrame(Vec3(), Vec3(1e-6, 0, 0), mk.v, {0, -1, -1, -1}) && !maskFromFrame(Vec3(NAN, 0, 0), mk.u, mk.v, {0, -1, -1, -1}));
+        // nothing painted: no tiles
+        FaceMask none = mk;
+        for (auto& [k, t] : none.tiles) t = std::make_shared<MaskTile>();
+        const auto blank = maskPicture(none, 0, w, h);
+        auto empty = maskFromFrame(mk.origin, mk.u, mk.v, {2, 7, -1, -1});
+        keys[3] = std::next(mk.tiles.begin(), 3)->first;
+        CHECK(readMaskPicture(*empty, keys, 0, blank.data(), w, h, size_t(w) * 4) && empty->tiles.empty());
+        MaskBudget all;
+        CHECK(!finishedMask(empty, {}, all) && !all.over);
+        // the budget: a mask that does not fit is left out, one that does is kept
+        MaskBudget budget;
+        budget.left = 20 * kMaskTexels;
+        auto whole = std::make_shared<FaceMask>(mk);
+        const auto kept = finishedMask(whole, {}, budget);
+        CHECK(!kept && budget.over && budget.left == 20 * kMaskTexels);   // (39 tiles: more than 20 tiles' worth)
+        auto small = std::make_shared<FaceMask>(mk);
+        while (small->tiles.size() > 5) small->tiles.erase(small->tiles.begin());
+        CHECK(finishedMask(small, {}, budget) && budget.left == 15 * kMaskTexels);
+        (void)made;
+    });
+
+    test("material brush: paints a picture over one big face, finer than the face, and adds nothing", [] {
         Mesh m;
         rect(m, 0, 0, 10, 10);
         Id f = onlyFace(m);
@@ -1691,7 +1804,7 @@ int main() {
             auto it = mk.tiles.find(key);
             if (it == mk.tiles.end()) return 0;
             const size_t i = (size_t(y - key.second * kMaskTile) * kMaskTile + size_t(x - key.first * kMaskTile)) * 4;
-            return colour ? it->second->color[i + 3] : it->second->cover[i + slot];
+            return colour ? (it->second->hasColour() ? it->second->color[i + 3] : 0) : it->second->cover(i / 4, slot);
         };
         CHECK(coverAt(*mask, c) > 0.7 * 255);
         CHECK(coverAt(*mask, c + Vec3(0.06, 0, 0)) == 0);   // (6 cm away: outside the brush)
@@ -1716,6 +1829,83 @@ int main() {
         CHECK(coverAt(*m.faces[f].mask, c2, true) > 0.7 * 255);
         const auto moved = movedMask(m.faces[f].mask, Vec3(3, 0, 1));
         CHECK(coverAt(*moved, c2 + Vec3(3, 0, 1), true) > 0.7 * 255 && coverAt(*moved, c + Vec3(3, 0, 1)) > 0.7 * 255);
+    });
+
+    test("material brush: a small face takes only the tiles it lies on, a plane per material; paint leaves its shape be", [] {
+        Mesh m;
+        const Vec3 c[3] = {{0, 0, 0}, {1.2, 0, 0}, {0, 0.8, 0}};
+        Id v[3];
+        for (int i = 0; i < 3; ++i) v[i] = m.addVertexRaw(c[i]);
+        for (int i = 0; i < 3; ++i) m.addEdgeRaw(v[i], v[(i + 1) % 3]);
+        const Id f = m.addFaceRaw({v[0], v[1], v[2]}, {}, Vec3(0, 0, 1));
+        m.touch();
+        TerrainBrush b;
+        b.radius = 3;   // (far bigger than the face)
+        b.hardness = 1;
+        TerrainStroke s(TerrainMode::Paint, b);
+        s.setPaintMaterial(2);
+        const Vec3 at(0.4, 0.3, 0);
+        CHECK(s.begin(m, at, f, Vec3(0, 0, 1)));   // (it gives the triangle its texture axis: a change of its own)
+        const uint64_t shape = m.shapeRevision();
+        for (int i = 0; i < 5; ++i) s.apply(m, at, 0.05);
+        CHECK(m.revision != shape && m.shapeRevision() == shape);   // (painted: its shape is as it was)
+        CHECK(!m.localChanges().empty() && m.localChanges().back().masksOnly);
+        const auto mask = m.faces[f].mask;
+        CHECK(mask != nullptr);
+        if (!mask) return;
+        // 1.2 x 0.8 m at 128 a metre, and its margin: 3 x 2 tiles at most (its box laid out from a tile's corner)
+        CHECK(mask->tiles.size() <= 6);
+        for (const auto& [key, t] : mask->tiles) CHECK(t->bytes() == kMaskTexels && !t->hasColour());   // (one material's plane)
+        // a vertex moved: its shape changed
+        TerrainBrush r;
+        r.radius = 3, r.force = 1;
+        TerrainStroke up(TerrainMode::Raise, r);
+        CHECK(up.begin(m, at, f, Vec3(0, 0, 1)));
+        up.apply(m, at, 0.05);
+        CHECK(m.shapeRevision() == m.revision && m.shapeRevision() != shape);
+    });
+
+    test("material brush: a mask compacted keeps every texel the face shows, on fewer tiles", [] {
+        const std::vector<Vec3> tri = {{0.3, 0.2, 0}, {1.5, 0.25, 0}, {0.35, 1.0, 0}};
+        FaceMask mk;   // (an older mask: its origin anywhere, tiles all round)
+        mk.origin = Vec3(-0.731, -0.413, 0);
+        mk.u = Vec3(1, 0, 0) * kMaskDensity, mk.v = Vec3(0, 1, 0) * kMaskDensity;
+        mk.mats[1] = 4;
+        auto value = [](int x, int y) { return uint8_t((x * 7 + y * 13) % 250 + 1); };
+        for (int ty = -1; ty < 5; ++ty)
+            for (int tx = -1; tx < 5; ++tx) {
+                auto t = std::make_shared<MaskTile>();
+                uint8_t* p = t->slotWritable(1);
+                for (int y = 0; y < kMaskTile; ++y)
+                    for (int x = 0; x < kMaskTile; ++x) p[size_t(y) * kMaskTile + x] = value(tx * kMaskTile + x, ty * kMaskTile + y);
+                t->summarize();
+                mk.tiles[{tx, ty}] = t;
+            }
+        const auto small = compactedMask(mk, tri);
+        CHECK(small != nullptr);
+        if (!small) return;
+        std::printf("    tiles %zu -> %zu\n", mk.tiles.size(), small->tiles.size());
+        CHECK(small->tiles.size() < mk.tiles.size() / 2);
+        auto at = [](const FaceMask& m, const Vec3& p) -> int {
+            const Vec2 t = m.texel(p);
+            const int x = (int)std::floor(t.x), y = (int)std::floor(t.y);
+            const MaskTileKey key{(int)std::floor(x / double(kMaskTile)), (int)std::floor(y / double(kMaskTile))};
+            auto it = m.tiles.find(key);
+            return it == m.tiles.end() ? -1 : it->second->cover(size_t(y - key.second * kMaskTile) * kMaskTile + size_t(x - key.first * kMaskTile), 1);
+        };
+        int checked = 0;
+        for (double a = 0.01; a < 1; a += 0.07)
+            for (double b2 = 0.01; a + b2 < 1; b2 += 0.07) {
+                const Vec3 p = tri[0] + (tri[1] - tri[0]) * a + (tri[2] - tri[0]) * b2;
+                const int before = at(mk, p), after = at(*small, p);
+                CHECK(before > 0 && before == after);
+                ++checked;
+            }
+        CHECK(checked > 50);
+        // compacted again: as it is
+        const auto again = compactedMask(*small, tri);
+        CHECK(again && again->tiles.size() == small->tiles.size() && again->origin.nearlyEquals(small->origin, 1e-9));
+        for (const auto& [k, t] : small->tiles) CHECK(again && again->tiles.count(k) && again->tiles.at(k) == t);
     });
 
     test("terrain: max density limits the triangles", [] {
@@ -5409,6 +5599,88 @@ int main() {
             CHECK(gearNotch(c, {onlyFace(c)}, {}, p, &r, &err));
             CHECK_EQ(r.circles, 0);
             CHECK_EQ(r.teeth, (int)std::lround(2 * 48 * 0.0104 * std::sin(kPi / 48) / (kPi * 0.001)));
+        });
+        test("rotors: every kind is a closed solid on the ground, sized as asked", [&] {
+            for (int k = 0; k < kRotorKindCount; ++k)
+                for (double D : {0.02, 0.2, 2.0}) {
+                    const RotorParams p = rotorDefaults(RotorKind(k), D);
+                    Mesh m;
+                    std::string name, err;
+                    RotorInfo info;
+                    const bool ok = buildRotor(p, m, &name, &info, &err);
+                    CHECK(ok);
+                    if (!ok) {
+                        std::printf("    %s Ø%g: %s\n", rotorKindName(RotorKind(k)), D, err.c_str());
+                        continue;
+                    }
+                    CHECK(closedSolid(m) && isSolid(m) && solidVolume(m) > 0);
+                    Vec3 mn, mx;
+                    bounds(m, mn, mx);
+                    CHECK(std::fabs(mn.z) < 1e-12);
+                    CHECK(std::fabs(mx.z - info.height) < 1e-9);
+                    // As wide as asked (to the facets of a disc: a little under).
+                    const double w = std::max(mx.x - mn.x, mx.y - mn.y);
+                    CHECK(w <= D * 1.0001 && w > D * 0.9);
+                    double rMax = 0;
+                    for (const Vertex& v : m.vertices)
+                        if (v.alive) rMax = std::max(rMax, std::hypot(v.p.x, v.p.y));
+                    CHECK(rMax <= D / 2 * 1.0001 && rMax > D / 2 * 0.99);
+                    CHECK(name.find(rotorKindName(RotorKind(k))) != std::string::npos || k == int(RotorKind::CentrifugalImpeller));
+                }
+        });
+        test("rotors: propellers by pitch, hand, duct; impellers by shroud", [&] {
+            RotorParams p = rotorDefaults(RotorKind::MarinePropeller, 0.2);
+            Mesh m;
+            std::string name, err;
+            RotorInfo info;
+            CHECK(buildRotor(p, m, &name, &info, &err));
+            CHECK(name == "Marine Propeller 3×Ø200 P180");
+            CHECK(std::fabs(info.pitchRatio - 0.9) < 1e-12);
+            // Constant pitch: tan φ = P / 2πr, steepest at the hub.
+            CHECK(info.rootAngle > info.tipAngle && std::fabs(info.tipAngle - std::atan2(0.18, 2 * kPi * 0.1) * 180 / kPi) < 1e-9);
+            CHECK(info.areaRatio > 0.3 && info.areaRatio < 0.8);
+            // Left hand: the mirror image, the same volume.
+            const double v = solidVolume(m);
+            p.leftHand = true;
+            Mesh lh;
+            CHECK(buildRotor(p, lh, &name, nullptr, &err) && name == "Marine Propeller 3×Ø200 P180 LH");
+            CHECK(std::fabs(solidVolume(lh) - v) < 1e-6 * v);
+            // Ducted: the blades reach into a nozzle round them.
+            p.leftHand = false;
+            p.ducted = true;
+            Mesh d;
+            CHECK(buildRotor(p, d, &name, nullptr, &err) && isSolid(d) && solidVolume(d) > v);
+            // A pitched-blade turbine at 90° is a paddle (no pitch to tell).
+            p = rotorDefaults(RotorKind::PitchedBladeTurbine, 0.2);
+            p.bladeAngle = 90;
+            CHECK(buildRotor(p, m, &name, &info, &err) && info.pitchRatio == 0 && info.tipAngle == 90);
+            // Impellers: open, semi-open with splitters, closed; radial and forward-curved blades.
+            for (ImpellerShroud s : {ImpellerShroud::Open, ImpellerShroud::SemiOpen, ImpellerShroud::Closed})
+                for (double b2 : {25.0, 90.0, 140.0}) {
+                    p = rotorDefaults(RotorKind::CentrifugalImpeller, 0.2);
+                    p.shroud = s;
+                    p.outletAngle = b2;
+                    p.splitters = s == ImpellerShroud::SemiOpen;
+                    Mesh im;
+                    const bool ok = buildRotor(p, im, &name, &info, &err);
+                    CHECK(ok && isSolid(im));
+                    if (!ok) std::printf("    impeller %d %g: %s\n", int(s), b2, err.c_str());
+                }
+            p = rotorDefaults(RotorKind::CentrifugalImpeller, 0.2);
+            p.inletAngle = p.outletAngle = 90;
+            CHECK(buildRotor(p, m, &name, &info, &err) && std::fabs(info.wrapAngle) < 1e-9); // radial blades: straight
+            // Bad sizes are refused, with a reason.
+            p = rotorDefaults(RotorKind::MarinePropeller, 0.2);
+            p.bore = p.hubDiameter;
+            CHECK(!buildRotor(p, m, &name, nullptr, &err) && !err.empty());
+            p = rotorDefaults(RotorKind::AxialFan, 0.2);
+            p.blades = 24;
+            p.bladeWidth = 0.2;
+            p.hubLength = 0.002;
+            CHECK(!buildRotor(p, m, &name, nullptr, &err) && !err.empty());
+            p = rotorDefaults(RotorKind::CentrifugalImpeller, 0.2);
+            p.inletDiameter = 0.01;
+            CHECK(!buildRotor(p, m, &name, nullptr, &err) && !err.empty());
         });
     }
 

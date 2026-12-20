@@ -55,7 +55,7 @@ struct FaceSide {
     Vec3 axis;
 };
 
-// Texture painted onto the surface around a vertex (Texture Brush). Weights
+// Texture painted onto the surface around a vertex (Material Brush). Weights
 // of one vertex add up to at most 1; the rest shows the faces' own material.
 struct PaintWeight {
     Id material = kNone;
@@ -87,7 +87,7 @@ struct Face {
     bool alive = true;
     bool hidden = false;
     FaceSide front, back;
-    // Texture Brush paint over it, as a picture (PaintMask.h); shared, so a change makes a new one. Null: none.
+    // Material Brush paint over it, as a picture (PaintMask.h); shared, so a change makes a new one. Null: none.
     std::shared_ptr<const FaceMask> mask;
 };
 
@@ -110,6 +110,10 @@ public:
 
     // Incremented on every change; renderers use it to invalidate caches.
     uint64_t revision = nextMeshRevision();
+    // The revision its shape last had: the same as revision, unless only faces' masks (the Material Brush's paint)
+    // changed since (Mesh::LocalChange::masksOnly). What depends on the shape alone (picking, snapping, whether it is
+    // a solid, shadows) goes by this, and is not made again at every dab of paint.
+    uint64_t shapeRevision() const { return revision == masksRevision_ ? shapeRevision_ : revision; }
     // Camera position; new faces without other orientation cues face the camera.
     Vec3 viewHint = Vec3(10, -10, 10);
     // New faces on the ground plane face down (SketchUp convention) instead of the camera.
@@ -251,10 +255,12 @@ public:
     struct LocalChange {
         uint64_t from = 0, to = 0;   // the revision before and after
         Vec3 mn, mx;
+        bool masksOnly = false;      // only faces' masks changed (the Material Brush): their paint is drawn again, not the faces
     };
     void beginLocalChange() { localFrom_ = revision; }
-    // topology: edges or faces were added or changed (the adjacency is built again when asked for).
-    void endLocalChange(const Vec3& mn, const Vec3& mx, bool topology);
+    // topology: edges or faces were added or changed (the adjacency is built again when asked for). masksOnly:
+    // nothing changed but faces' masks (PaintMask.h).
+    void endLocalChange(const Vec3& mn, const Vec3& mx, bool topology, bool masksOnly = false);
     // The latest local changes, oldest first (a few dozen are kept).
     const std::vector<LocalChange>& localChanges() const { return localChanges_; }
 
@@ -304,6 +310,7 @@ private:
     mutable bool gridDirty_ = true;
     Id nextCurve_ = 1;
     uint64_t localFrom_ = 0;
+    uint64_t masksRevision_ = 0, shapeRevision_ = 0;   // (the revision a masks-only change made, and the shape's under it)
     std::vector<LocalChange> localChanges_;
 
     friend struct MeshSerializer;
@@ -316,7 +323,7 @@ public:
 // projection unless the side has an explicit mapping).
 Vec2 faceTexCoord(const Face& f, bool frontSide, const Vec3& p, const Material* m);
 // The default projection only (ignores an explicit mapping): how a texture
-// painted over the face with the Texture Brush lies on it.
+// painted over the face with the Material Brush lies on it.
 Vec2 projectedTexCoord(const Face& f, bool frontSide, const Vec3& p, const Material* m);
 // Explicit mapping that stretches one copy of the texture over the face extents.
 TexMap fitTextureToFace(const Mesh& mesh, Id f, bool frontSide);

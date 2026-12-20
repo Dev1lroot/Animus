@@ -114,6 +114,7 @@ private:
     uint64_t syncedRevision_ = 0;          // the mesh as this stroke last left it
     Vec3 dmn_, dmx_;                       // this step's change
     bool changed_ = false, topology_ = false;
+    bool masksOnly_ = false;               // this step changed only faces' masks (the Material Brush)
     int splitBudget_ = 0;
     Id paintMat_ = kNone;
     std::vector<char> overlay_;

@@ -47,7 +47,7 @@ After a change, run `./build.sh test` here, then build and test both programs:
   pages, upload) and Spatia's appendFormaMesh (Y up, its batches) both use it; what a face is drawn as is decided
   there, once.
 - Forma's pictures must stay the same, pixel for pixel, through a change that means no new look: compare its
-  thumbnails before and after, as for the shading. Its self-test paints with the Texture Brush and checks the colour.
+  thumbnails before and after, as for the shading. Its self-test paints with the Material Brush and checks the colour.
 
 ## The GPU
 

@@ -46,6 +46,16 @@ struct PrimitiveFields {
 };
 PrimitiveFields primitiveFields(PrimitiveKind k);
 
+// Sizing by an edge instead of the radius: the length of one edge for each unit of radius (0 where an edge does
+// not give the size). The Platonic solids (every edge alike, the radius to the corners), and the cylinder's and
+// cone's base polygon (2 sin(pi/segments)): a hexagon's edge is its radius, a pentagon's is not.
+double primitiveEdgePerRadius(const PrimitiveParams& p);
+// The radius that gives that edge length (the same value back where an edge does not give the size).
+double primitiveRadiusForEdge(const PrimitiveParams& p, double edge);
+// A regular n-gon's edge for its radius (to the corners), and its radius for an edge.
+double polygonEdge(int sides, double radius);
+double polygonRadius(int sides, double edge);
+
 // Builds the primitive into `out` (which should be empty): it stands on the
 // ground plane (lowest point at z = 0), centred on the Z axis, with every face
 // pointing outwards. Returns false (and explains in `err`) for bad parameters.

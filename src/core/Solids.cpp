@@ -875,13 +875,13 @@ bool isSolidCached(const Mesh& m) {
     static std::unordered_map<uint64_t, bool> known; // by mesh revision (copies share it, with the same content)
     {
         std::lock_guard<std::mutex> g(lock);
-        auto it = known.find(m.revision);
+        auto it = known.find(m.shapeRevision());   // (paint on its faces changes nothing of it)
         if (it != known.end()) return it->second;
     }
     const bool solid = m.aliveFaceCount() > 0 && isSolid(m);
     std::lock_guard<std::mutex> g(lock);
     if (known.size() > 4096) known.clear();
-    known[m.revision] = solid;
+    known[m.shapeRevision()] = solid;
     return solid;
 }
 

@@ -2,7 +2,7 @@
 #pragma once
 // The scene renderer: a document's model as Forma's viewport shows it, drawn on Animus' GPU layer (render/Gpu.h:
 // Vulkan, or OpenGL 3.3 where there is none). Its faces come from the mesh builder (render/MeshDraw.h), lit by the
-// shared shading (render/Shading.h), with the Texture Brush's paint, the materials' pictures and their own shaders,
+// shared shading (render/Shading.h), with the Material Brush's paint, the materials' pictures and their own shaders,
 // sun shadows (a map of the whole model; Game Mode's soft map near the camera; ray traced in the cinematic style),
 // the sky, ambient occlusion, light rays, and the editor's lines and overlays.
 //
@@ -137,7 +137,9 @@ public:
     // (dithered: nothing pops), and left out beyond it, shadow too.
     // Reflections and the light around (Source's cubemaps): a light probe for each kProbeCell-wide square of the
     // level, taken where the eye is near (the kProbeSlots nearest), a face a frame, again when the level or the sky
-    // changes; and one of the sky alone. size: each probe's side in texels (32 .. 512), 0: none (the sky's gradient).
+    // changes; and one of the sky alone. A body of water (func_water) has one of its own instead, taken above the
+    // middle of its surface, that serves all of it (no square that is only water gets one). size: each probe's side
+    // in texels (32 .. 512), 0: none (the sky's gradient).
     void setReflections(int size);
     int reflections() const { return probeSize_; }
     // Global illumination (needs the light probes: their sky's): a grid of probes round the eye tracing rays into the
@@ -163,6 +165,9 @@ public:
     static constexpr double kDetailReachPerMetre = 55;
     static constexpr float kShellReach = 70;    // grass cards
     static constexpr float kThingsReach = 35;   // strewn things (a surface's stones, tufts)
+    // grass cards cast their shadows this far round the eye (the near map's, then a few millimetres a texel), even
+    // without soft shadows: in the whole level's map a blade is thinner than a texel
+    static constexpr double kGrassShadowReach = 12;
     bool softShadows() const { return softShadows_; }
 
     // Bake Materials: triangles drawn flat onto a page, once for each of the pictures a baked material keeps. Each
@@ -245,6 +250,8 @@ private:
     };
     struct MeshGpu {
         uint64_t revision = 0, matRevision = 0, heatKey = 0;
+        // the mesh's revision when its shape last changed (not only its faces' paint): what its shadows and rays go by
+        uint64_t geomRevision = 0;
         std::vector<MeshChunk> chunks;
         std::vector<int> faceChunk;
         std::unordered_map<uint64_t, int> cellChunk;
@@ -256,15 +263,18 @@ private:
         Vec3 bmin, bmax;
         bool bany = false;
         struct MaskPage {
-            gpu::Texture cover, color;
+            gpu::Texture cover, color;   // (color: only once a colour is painted on a tile there)
+            bool one = false;            // a byte a texel: one slot (core/PaintMask.h, maskOneSlot)
         };
         struct MaskSlot {
-            int cell = 0;
+            int page = 0, at = 0;        // its cell: the page, and the cell on it
+            int slot = -1;               // the slot it holds alone (its page's of one), -1 the four
             uint64_t key = 0;
         };
         std::vector<MaskPage> maskPages;
         std::map<std::tuple<Id, int, int>, MaskSlot> maskSlots;
-        int maskCells = 0;
+        int maskFilling[2] = {-1, -1}, maskFilled[2] = {0, 0};      // by kind (four, one): the page being filled, its cells used
+        std::vector<std::pair<int, int>> maskFreeCells[2];          // by kind: cells given back (page, cell on it)
         struct MaskRegion {
             int base = 0, size = 0;
         };
@@ -272,7 +282,7 @@ private:
         int maskIndexRows = 0;
         std::vector<uint8_t> maskIndexData;
         std::map<Id, std::vector<MaskRegion>> maskRegions;
-        std::vector<MaskRegion> maskFree;
+        std::multimap<int, int> maskFree;   // runs of the index free to be used again: size, first
         int maskIndexDirtyFrom = -1, maskIndexDirtyTo = -1;
     };
     using Casters = std::vector<std::pair<const MeshGpu*, Mat4>>;
@@ -288,13 +298,20 @@ private:
         std::vector<float> normal, profile, selected, hidden, faded, fadedProfile;
     };
 
-    void buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id def = kNone, const std::pair<Vec3, Vec3>* changed = nullptr);
-    int maskSlot(MeshGpu& g, Id f, const FaceMask& mask, const MaskTileKey& key);
+    // changed: only what lies in that box changed (masksOnly: only faces' masks there, so only their layers are made
+    // again)
+    void buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id def = kNone, const std::pair<Vec3, Vec3>* changed = nullptr,
+                   bool masksOnly = false);
+    // the cell of face f's tile (its page, the cell on it), sent again if it changed; slot: the mask's one slot
+    // (maskOneSlot), -1 none
+    std::pair<int, int> maskSlot(MeshGpu& g, Id f, const FaceMask& mask, const MaskTileKey& key, int slot);
+    void freeMaskSlots(MeshGpu& g, Id f, const FaceMask* keep);
     MeshGpu::MaskRegion maskRegion(MeshGpu& g, Id f, int size);
     void freeMaskRegions(MeshGpu& g, Id f);
     void sendMaskIndex(MeshGpu& g);
     void freeMaskPages(MeshGpu& g);
     gpu::Texture curMaskTex_, curMaskIndex_;
+    bool curMaskOne_ = false;   // (the page being drawn from is of one slot)
     uint64_t heatKey(const Document& doc, Id def) const;
     Id heatBone_ = kNone;
     void freeMesh(MeshGpu& g);
@@ -334,11 +351,13 @@ private:
     void uploadRayScene(const Casters& casters);
     bool renderSceneDepth(const Casters& meshes, const Camera& cam);
     void drawLightRays(const Camera& cam, const RenderStyle& st);
-    void drawShadowCasters(gpu::Texture depth, int size, const Mat4& vp, const Casters& casters);
+    // cards: the surfaces' grass cards cast too, their blades cut out (the near map: they are finer than the far one's texels)
+    void drawShadowCasters(gpu::Texture depth, int size, const Mat4& vp, const Casters& casters, bool cards = false);
     // depth only, moved as its material's shader moves it (else the plain depth program); vp: the view's
     void drawBatchDepth(const Batch& b, gpu::Buffer vb, const Mat4& vp, const Mat4& xf, gpu::Cull cull);
     bool ensureNearShadowMap();
-    void renderNearShadowMap(const Casters& casters, const Camera& cam, const Vec3& mn, const Vec3& mx);
+    // radius: how far round the eye it reaches (the soft shadows' reach, or kGrassShadowReach for the grass alone)
+    void renderNearShadowMap(const Casters& casters, const Camera& cam, const Vec3& mn, const Vec3& mx, double radius);
     void updateSun(const RenderStyle& st);
     void computeAmbientOcclusion(const Camera& cam);   // (before the target's pass: into aoTex_)
     void blendAmbientOcclusion(const Camera& cam);     // (in it: multiplied over the faces)
@@ -348,13 +367,15 @@ private:
 
     gpu::Device& dev_;
     Decode decode_;
-    Program face_, faceMask_, line_, sky_, flat_, depth_, ao_, aoBlend_, volume_, overlay_;
+    Program face_, faceMask_, line_, sky_, flat_, depth_, cardDepth_, ao_, aoBlend_, volume_, overlay_;
     // Light probes (setReflections)
     Program probeSky_, probePack_, probeFilter_;
     struct ProbeSlot {
         bool used = false, ready = false;   // (ready: its layers hold a capture, maybe an older one)
         int cx = 0, cy = 0;                 // its square
-        Vec3 pos, bmin, bmax;
+        Id water = kNone;                   // or the body of water it is above (its func_water instance)
+        Vec3 pos, bmin, bmax;               // where it is taken, the box it serves
+        double zmin = 0, zmax = 0;          // the height its reflections are corrected to (the level's)
         int face = 0;                       // the next face to draw (6: up to date)
     };
     std::array<ProbeSlot, kProbeSlots> probes_{};
@@ -363,7 +384,17 @@ private:
     bool skyProbeReady_ = false, capturing_ = false;
     uint64_t skyKey_ = 0, sceneKey_ = 0, sceneKeySeen_ = 0;
     std::chrono::steady_clock::time_point sceneChanged_{};
-    void updateProbes(const Document& doc, const Camera& cam, const Casters& casters, const Vec3& mn, const Vec3& mx);
+    // a body of water: its func_water instance, its box (the model's coordinates), its meshes where they stand
+    struct WaterBody {
+        Id id = kNone;
+        Vec3 bmin, bmax;
+        Casters meshes;
+    };
+    void updateProbes(const Document& doc, const Camera& cam, const Casters& casters, const std::vector<WaterBody>& waters,
+                      const Vec3& mn, const Vec3& mx);
+    // whether a square of the level is only water (its middle and its corners: the water above whatever is under it)
+    bool squareIsWater(const Casters& casters, const std::vector<WaterBody>& waters, int cx, int cy);
+    std::map<std::pair<int, int>, bool> probeWet_;   // (squareIsWater's, till the level changes)
     bool makeProbeTextures();
     void freeProbes();
     void captureSkyProbe(const Document& doc);
