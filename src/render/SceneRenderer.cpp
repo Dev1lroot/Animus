@@ -2208,8 +2208,10 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
     else if (st.materialFaces() && !st.showColors()) mode = 3;
     const bool images = st.showTextures(), shaders = st.showShaders();
     const bool mirrored = model.det3() < 0;   // (a mirroring transform flips the triangles' winding)
-    const bool cull = culling_ && fade <= 0;
     const bool xray = st.xray;
+    // X-ray: the faces see-through, their backs not drawn at all (else the back colour of every inner side shows
+    // through the fronts); two-sided things (grass cards, cut-out leaves) too
+    const bool cull = xray || (culling_ && fade <= 0);
     const Mat4 mvp = cam.viewProjection() * model;
     // the plain faces' program in a state, with this mesh's uniforms (each pipeline's once)
     std::set<uint32_t> ready;
@@ -2298,8 +2300,8 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                 if (advF || advB) {
                     // Each side on its own: the physically based shading works one material at a time.
                     for (const bool front : {false, true}) {   // far side first, for what is see-through
-                        if (!front && ((cull && !b.cutout) || b.oneSided)) continue;
-                        const Cull c = b.bothSides ? Cull::None : front ? Cull::Back : Cull::Front;
+                        if (!front && (xray || (cull && !b.cutout) || b.oneSided)) continue;
+                        const Cull c = xray ? Cull::Back : b.bothSides ? Cull::None : front ? Cull::Back : Cull::Front;
                         if (const Material* adv = front ? advF : advB) {
                             State s;
                             s.color = targetColor_, s.depth = targetDepth_, s.samples = targetSamples_;
@@ -2315,7 +2317,8 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                     continue;
                 }
                 // (grass cards and cut-out leaves: one plane seen from both sides, so never culled)
-                drawPlain(b.texFront && images, b.texBack && images, cull && !b.bothSides && !b.cutout ? Cull::Back : Cull::None);
+                drawPlain(b.texFront && images, b.texBack && images,
+                          xray || (cull && !b.bothSides && !b.cutout) ? Cull::Back : Cull::None);
             }
         }
     }
@@ -3820,7 +3823,7 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
             if (!doc.selection.faces.count(f)) addFace(f);
         Over o;
         o.bias = -1;
-        o.cullBack = culling_;
+        o.cullBack = culling_ || st.xray;   // (X-ray: a face's back is not drawn, nor its stipple)
         drawOverlayFaces(sel, cam, Color::rgb8(0, 0, 220), true, o);
     }
 
