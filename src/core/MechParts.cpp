@@ -173,6 +173,21 @@ public:
         return faces;
     }
 
+    // A flat face at height z from points in order (any winding), facing up or down.
+    Id flat(const std::vector<Vec2>& pts, double z, bool up) {
+        std::vector<Id> ids;
+        for (const Vec2& q : pts) {
+            const Id v = m_.addVertex(Vec3(q.x, q.y, z));
+            if (ids.empty() || ids.back() != v) ids.push_back(v);
+        }
+        while (ids.size() > 1 && ids.front() == ids.back()) ids.pop_back();
+        if (ids.size() < 3) return kNone;
+        return m_.addFaceRaw(ids, {}, Vec3(0, 0, up ? 1 : -1));
+    }
+
+    // The edges of a circle's ring at height z as one curve.
+    void curveRing(const Loop2& L, double z) { markCurve(L, ring(L, z)); }
+
     // Soft edges and circle curves, once all faces are in.
     void finish() {
         for (const auto& [a, b] : soft_) {
@@ -353,11 +368,13 @@ struct ToothShape {
 };
 } // namespace
 
-static bool involuteTooth(double m, double z, double pressureAngle, double backlash, int flankSteps, ToothShape& T, std::string* err) {
+static bool involuteTooth(double m, double z, double pressureAngle, double backlash, int flankSteps, ToothShape& T, std::string* err,
+                          double depth = 1) {
     if (!(m > 0)) return fail(err, "The module must be above zero.");
     if (!(pressureAngle >= 10 && pressureAngle <= 35)) return fail(err, "Use a pressure angle of 10° to 35°.");
+    if (!(depth >= 0.2 && depth <= 1.5)) return fail(err, "Use a tooth depth of 20 % to 150 % of the standard.");
     const double alpha = pressureAngle * kPi / 180;
-    const double r = m * z / 2, rb = r * std::cos(alpha), ra = r + m, rf = r - 1.25 * m;
+    const double r = m * z / 2, rb = r * std::cos(alpha), ra = r + depth * m, rf = r - 1.25 * depth * m;
     if (!(rf > 0)) return fail(err, "Too few teeth for this module.");
     // Half the tooth's angular thickness at the pitch circle, less backlash.
     const double psi = (kPi * m / 2 - std::max(0.0, backlash)) / (2 * r);
@@ -411,8 +428,12 @@ std::vector<Vec2> spurGearOutline(const GearParams& p, std::vector<char>* smooth
     const int z = p.teeth;
     if (!(m > 0)) return fail(err, "The module must be above zero."), pts;
     if (z < 6 || z > 1000) return fail(err, "Use 6 to 1000 teeth."), pts;
+    if (!(std::fabs(p.helixAngle) <= 45)) return fail(err, "Use a helix angle of 45° at most."), pts;
+    // A helical gear's end face: the pressure angle there is steeper than across the teeth.
+    const double beta = p.helixAngle * kPi / 180;
+    const double transverse = std::atan(std::tan(p.pressureAngle * kPi / 180) / std::cos(beta)) * 180 / kPi;
     ToothShape T;
-    if (!involuteTooth(m, z, p.pressureAngle, p.backlash, p.flankSteps, T, err)) return pts;
+    if (!involuteTooth(m, z, std::clamp(transverse, 10.0, 35.0), p.backlash, p.flankSteps, T, err, p.toothDepth)) return pts;
     for (int i = 0; i < z; ++i) {
         const double c = 2 * kPi * i / z;
         for (size_t k = 0; k < T.pts.size(); ++k) {
@@ -422,7 +443,7 @@ std::vector<Vec2> spurGearOutline(const GearParams& p, std::vector<char>* smooth
         }
     }
     if (info) {
-        const double alpha = p.pressureAngle * kPi / 180;
+        const double alpha = transverse * kPi / 180;
         info->pitchDiameter = 2 * T.r;
         info->outsideDiameter = 2 * T.ra;
         info->rootDiameter = 2 * T.rf;
@@ -585,6 +606,18 @@ bool buildGear(const GearParams& p, Mesh& out, std::string* name, GearInfo* info
         if (!buildBevel(p, out, gi, err)) return false;
         std::snprintf(buf, sizeof buf, "Bevel Gear m%g z%d-%d", m * 1000, p.teeth, p.mateTeeth > 0 ? p.mateTeeth : p.teeth);
         label = buf;
+    } else if (p.kind == GearKind::Spur && p.helixAngle != 0) {
+        ShaftPiece piece;
+        piece.kind = ShaftPiece::Gear;
+        piece.z1 = w;
+        piece.gear = p;
+        if (spurGearOutline(p, nullptr, &gi, err).empty()) return false;
+        if (p.bore > 0 && p.bore / 2 > gi.rootDiameter / 2 - 0.5 * m)
+            return fail(err, "The bore is too large for this gear: under " + fmtMM((gi.rootDiameter - m) * 1000) + " mm.");
+        if (!buildShaft({piece}, p.bore / 2, p.boreSegments, out, err)) return false;
+        std::snprintf(buf, sizeof buf, "Helical Gear m%g z%d %g°%s", m * 1000, p.teeth, std::fabs(p.helixAngle),
+                      p.helixAngle > 0 ? " RH" : " LH");
+        label = buf;
     } else if (p.kind == GearKind::Spur) {
         std::vector<char> sm;
         std::string e;
@@ -614,24 +647,27 @@ bool buildGear(const GearParams& p, Mesh& out, std::string* name, GearInfo* info
         const double alpha = p.pressureAngle * kPi / 180, ta = std::tan(alpha);
         const double pitch = kPi * m;
         const double hp = p.rackHeight > 0 ? p.rackHeight : 3 * m; // bottom to pitch line
-        if (hp <= 1.25 * m + 1e-9) return fail(err, "The rack must reach more than 1.25 × module below the pitch line.");
+        if (hp <= 1.25 * std::max(1.0, p.toothDepth) * m + 1e-9)
+            return fail(err, "The rack must reach further below the pitch line than its teeth go.");
         const double half = (pitch / 2 - std::max(0.0, p.backlash)) / 2; // tooth half-thickness at the pitch line
-        const double tip = half - m * ta, root = half + 1.25 * m * ta;
+        const double k = p.toothDepth;
+        if (!(k >= 0.2 && k <= 1.5)) return fail(err, "Use a tooth depth of 20 % to 150 % of the standard.");
+        const double tip = half - k * m * ta, root = half + 1.25 * k * m * ta;
         if (tip <= 0.02 * m) return fail(err, "The teeth come to a point: a smaller pressure angle.");
         if (root >= pitch / 2) return fail(err, "The teeth run into each other at the root: a smaller pressure angle.");
         const int n = p.teeth;
         const double len = n * pitch, x0 = -len / 2;
         // Pitch line at y = 0: teeth up to +m, root at -1.25 m, bottom at -hp.
         std::vector<Vec2> top; // left to right along the toothed side
-        top.push_back({x0, -1.25 * m});
+        top.push_back({x0, -1.25 * k * m});
         for (int i = 0; i < n; ++i) {
             const double c = x0 + (i + 0.5) * pitch;
-            top.push_back({c - root, -1.25 * m});
-            top.push_back({c - tip, m});
-            top.push_back({c + tip, m});
-            top.push_back({c + root, -1.25 * m});
+            top.push_back({c - root, -1.25 * k * m});
+            top.push_back({c - tip, k * m});
+            top.push_back({c + tip, k * m});
+            top.push_back({c + root, -1.25 * k * m});
         }
-        top.push_back({x0 + len, -1.25 * m});
+        top.push_back({x0 + len, -1.25 * k * m});
         std::vector<Vec2> pts = {{x0, -hp}, {x0 + len, -hp}};
         for (auto it = top.rbegin(); it != top.rend(); ++it) pts.push_back(*it);
         // Shift so the rack's middle sits on the origin.
@@ -688,7 +724,12 @@ bool gearMeshPlacement(const GearParams& a, const GearParams& b, Mat4& out, std:
               Mat4::rotation({0, 0, 1}, kPi - kPi / b.teeth) * Mat4::translation({0, 0, -gb.apexHeight});
         return true;
     }
+    if (std::fabs(a.helixAngle + b.helixAngle) > 1e-6 && a.kind == GearKind::Spur && b.kind == GearKind::Spur)
+        return fail(err, "Slanted (helical) gears side by side mesh with the same slant of the other hand.");
+    if ((a.kind == GearKind::Rack && b.helixAngle != 0) || (b.kind == GearKind::Rack && a.helixAngle != 0))
+        return fail(err, "A rack has straight teeth: it meshes only with straight gears.");
     if (a.kind == GearKind::Spur && b.kind == GearKind::Spur) {
+        // (Slanted teeth of the other hand stay in mesh all along, both starting at z = 0.)
         // Teeth of a spur gear are centred at 2πi/z: a has one pointing at +X,
         // so b turns to put a gap at its -X side.
         const double d = gearCentreDistance(m, a.teeth, b.teeth);
@@ -717,6 +758,368 @@ bool gearMeshPlacement(const GearParams& a, const GearParams& b, Mat4& out, std:
         return true;
     }
     return fail(err, "Two racks do not mesh with each other: one of them must be a spur gear.");
+}
+
+namespace {
+
+// ---- round parts built piece by piece along Z (buildShaft) ---------------------------------------------------------
+
+Vec2 rot2(const Vec2& q, double a) {
+    const double c = std::cos(a), s = std::sin(a);
+    return {q.x * c - q.y * s, q.x * s + q.y * c};
+}
+
+bool insidePoly(const std::vector<Vec2>& poly, const Vec2& q) {
+    bool c = false;
+    for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+        if (((poly[i].y > q.y) != (poly[j].y > q.y)) &&
+            (q.x < (poly[j].x - poly[i].x) * (q.y - poly[i].y) / (poly[j].y - poly[i].y) + poly[i].x))
+            c = !c;
+    return c;
+}
+
+// A thread's profile over one pitch: (share of the pitch, height 0 root .. 1 crest), from the root's start.
+struct ThreadRow {
+    double u, h;
+};
+std::vector<ThreadRow> threadRows(const ThreadForm& t) {
+    const double f = t.depth * std::tan(t.flankAngle * kPi / 180) / t.pitch; // each flank across, share of the pitch
+    const double c = 0.5 - 2 * f * (1 - t.pitchLine);                       // the crest: half the pitch at the pitch line
+    const double g = 1 - c - 2 * f;                                         // the root
+    return {{0, 0}, {g, 0}, {g + f, 1}, {g + f + c, 1}};
+}
+
+} // namespace
+
+double threadGapCentre(const ThreadForm& t) {
+    const auto r = threadRows(t);
+    return std::fmod(r[2].u + (r[3].u - r[2].u) / 2 + 0.5, 1.0);
+}
+
+bool threadFormOk(const ThreadForm& t, std::string* err) {
+    if (!(t.pitch > 0) || !(t.depth > 0)) return fail(err, "The thread's pitch and depth must be above zero.");
+    const auto r = threadRows(t);
+    if (!(r[1].u > 0.02) || !(r[3].u - r[2].u > 0.02)) return fail(err, "The thread is too deep for its pitch: its flanks meet.");
+    return true;
+}
+
+bool buildShaft(const std::vector<ShaftPiece>& piecesIn, double bore, int boreSides, Mesh& out, std::string* err) {
+    if (piecesIn.empty()) return fail(err, "Nothing to build.");
+    std::vector<ShaftPiece> pieces = piecesIn;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        if (!(pieces[i].z1 - pieces[i].z0 > 1e-7)) return fail(err, "A piece of the part has no length.");
+        if (i && std::fabs(pieces[i].z0 - pieces[i - 1].z1) > 1e-9) return fail(err, "The pieces of the part do not follow on.");
+    }
+    Builder b(out);
+    struct Rings {
+        std::vector<Id> lo, hi;
+    };
+    std::vector<Rings> rings(pieces.size());
+    std::vector<std::pair<Id, Id>> soft, hard;
+    double minRadius = 1e300; // what the hole must stay inside
+    for (size_t pi = 0; pi < pieces.size(); ++pi) {
+        const ShaftPiece& P = pieces[pi];
+        Rings& R = rings[pi];
+        if (P.kind == ShaftPiece::Plain) {
+            if (!(P.radius > 0)) return fail(err, "A plain piece has no radius.");
+            const Loop2 c = circle(P.radius, std::clamp(P.sides, 8, 512));
+            R.lo = b.ring(c, P.z0);
+            R.hi = b.ring(c, P.z1);
+            b.wall(c, P.z0, c, P.z1, true);
+            minRadius = std::min(minRadius, P.radius);
+        } else if (P.kind == ShaftPiece::Gear) {
+            std::vector<char> sm;
+            GearInfo gi;
+            std::string e;
+            std::vector<Vec2> pts = spurGearOutline(P.gear, &sm, &gi, &e);
+            if (pts.empty()) return fail(err, e);
+            const Loop2 outline = makeLoop(std::move(pts), std::move(sm));
+            minRadius = std::min(minRadius, gi.rootDiameter / 2);
+            const double r = gi.pitchDiameter / 2;
+            const double kappa = std::tan(P.gear.helixAngle * kPi / 180) / r; // turn per length along Z
+            auto at = [&](double z) {
+                Loop2 L = outline;
+                const double a = P.phase + kappa * z;
+                for (Vec2& q : L.p) q = rot2(q, a);
+                return L;
+            };
+            if (kappa == 0) {
+                const Loop2 L = at(0);
+                R.lo = b.ring(L, P.z0);
+                R.hi = b.ring(L, P.z1);
+                b.wall(L, P.z0, L, P.z1, true);
+            } else {
+                // Slices, each turned a little: a sixth of a tooth at most.
+                const double turn = std::fabs(kappa) * (P.z1 - P.z0);
+                const int n = std::clamp(int(std::ceil(turn / (2 * kPi / P.gear.teeth / 6))), 1, 4000);
+                std::vector<Id> prev = b.ring(at(P.z0), P.z0);
+                R.lo = prev;
+                const size_t N = prev.size();
+                for (int k = 1; k <= n; ++k) {
+                    const double z = P.z0 + (P.z1 - P.z0) * k / n;
+                    const std::vector<Id> cur = b.ring(at(z), z);
+                    for (size_t i = 0; i < N; ++i) {
+                        const size_t j = (i + 1) % N;
+                        const Vec2 t = outline.p[j] - outline.p[i];
+                        const Vec2 o = rot2(Vec2(t.y, -t.x), P.phase + kappa * z);
+                        const Vec3 hint(o.x, o.y, 0);
+                        out.addFaceRaw({prev[i], prev[j], cur[j]}, {}, hint);
+                        out.addFaceRaw({prev[i], cur[j], cur[i]}, {}, hint);
+                        soft.push_back({prev[i], cur[j]});
+                        if (outline.smooth[i]) soft.push_back({prev[i], cur[i]});
+                        if (k < n) soft.push_back({cur[i], cur[j]});
+                    }
+                    prev = cur;
+                }
+                R.hi = prev;
+            }
+        } else {
+            const ThreadForm& T = P.thread;
+            if (!threadFormOk(T, err)) return false;
+            if (!(P.radius > T.depth)) return fail(err, "The thread is deeper than the part is thick.");
+            minRadius = std::min(minRadius, P.radius - T.depth);
+            const std::vector<ThreadRow> rows = threadRows(T);
+            const int M = (int)rows.size();
+            const int S = std::clamp(T.starts, 1, 16), hand = T.leftHand ? -1 : 1;
+            const int N = std::clamp(P.sides, 12, 720);
+            const double Pp = T.pitch, lead = S * Pp;
+            struct Pt {
+                Id v;
+                double key;
+            };
+            auto profile = [&](double w, double& h, double& key) {
+                const double k = std::floor(w), f = w - k;
+                int i = 0;
+                for (int j = 0; j < M; ++j)
+                    if (rows[j].u <= f) i = j;
+                const double u1 = i + 1 < M ? rows[i + 1].u : 1 + rows[0].u, h1 = i + 1 < M ? rows[i + 1].h : rows[0].h;
+                const double t = u1 - rows[i].u > 1e-12 ? (f - rows[i].u) / (u1 - rows[i].u) : 0;
+                h = rows[i].h + (h1 - rows[i].h) * t;
+                key = k * M + i + t;
+            };
+            const double near = 3 * kTol;
+            std::vector<std::vector<Pt>> cols(N);
+            for (int j = 0; j < N; ++j) {
+                const double th = 2 * kPi * j / N;
+                const Vec2 dir(std::cos(th), std::sin(th));
+                const double cj = T.phase * Pp + hand * lead * j / N;
+                auto add = [&](double z, double w) {
+                    double h, key;
+                    profile(w, h, key);
+                    const double r = P.radius - T.depth * (1 - h);
+                    cols[j].push_back({out.addVertex(Vec3(dir.x * r, dir.y * r, z)), key});
+                };
+                add(P.z0, (P.z0 - cj) / Pp);
+                const double w0 = (P.z0 - cj) / Pp, w1 = (P.z1 - cj) / Pp;
+                for (double k = std::floor(w0); k <= std::ceil(w1); k += 1)
+                    for (int i = 0; i < M; ++i) {
+                        const double z = cj + Pp * (k + rows[i].u);
+                        if (z <= P.z0 + near || z >= P.z1 - near) continue;
+                        const double r = P.radius - T.depth * (1 - rows[i].h);
+                        cols[j].push_back({out.addVertex(Vec3(dir.x * r, dir.y * r, z)), k * M + i});
+                    }
+                add(P.z1, w1);
+            }
+            for (int j = 0; j < N; ++j) {
+                R.lo.push_back(cols[j].front().v);
+                R.hi.push_back(cols[j].back().v);
+            }
+            // Zip each column to the next by the profile's corners (the thread's helix lines).
+            for (int j = 0; j < N; ++j) {
+                const std::vector<Pt>& A = cols[j];
+                std::vector<Pt> B = cols[(j + 1) % N];
+                if (j + 1 == N)
+                    for (Pt& q : B) q.key -= hand * S * M; // (the first column, a whole lead on)
+                const double th = 2 * kPi * (j + 0.5) / N;
+                const Vec3 hint(std::cos(th), std::sin(th), 0);
+                size_t i = 0, k = 0;
+                while (i + 1 < A.size() || k + 1 < B.size()) {
+                    const bool stepA = k + 1 >= B.size() || (i + 1 < A.size() && A[i + 1].key <= B[k + 1].key);
+                    if (stepA) {
+                        out.addFaceRaw({A[i].v, B[k].v, A[i + 1].v}, {}, hint);
+                        soft.push_back({A[i].v, A[i + 1].v});
+                        ++i;
+                    } else {
+                        out.addFaceRaw({A[i].v, B[k].v, B[k + 1].v}, {}, hint);
+                        soft.push_back({B[k].v, B[k + 1].v});
+                        ++k;
+                    }
+                    const bool corner = std::fabs(A[i].key - B[k].key) < 1e-9 && std::fabs(A[i].key - std::round(A[i].key)) < 1e-9;
+                    if (!(i + 1 == A.size() && k + 1 == B.size())) (corner ? hard : soft).push_back({A[i].v, B[k].v});
+                }
+            }
+        }
+    }
+    if (bore > 0 && bore >= minRadius - 1e-6) return fail(err, "The hole is too big: it would cut into the teeth or the thread.");
+
+    // Ends, and the hole.
+    const Loop2 boreLoop = bore > 0 ? circle(bore, std::max(boreSides, 8)) : Loop2();
+    const double zLo = pieces.front().z0, zHi = pieces.back().z1;
+    {
+        std::vector<std::vector<Id>> h0, h1;
+        if (bore > 0) {
+            h0.push_back(b.ring(boreLoop, zLo));
+            h1.push_back(b.ring(boreLoop, zHi));
+            b.wall(boreLoop, zLo, boreLoop, zHi, false);
+        }
+        out.addFaceRaw(rings.front().lo, h0, Vec3(0, 0, -1));
+        out.addFaceRaw(rings.back().hi, h1, Vec3(0, 0, 1));
+        if (bore > 0) {
+            b.curveRing(boreLoop, zLo);
+            b.curveRing(boreLoop, zHi);
+        }
+    }
+
+    // Where one piece meets the next: what of either stands out beyond the other, facing away from it.
+    const double near = 3 * kTol;
+    for (size_t pi = 0; pi + 1 < pieces.size(); ++pi) {
+        std::vector<Id>& A = rings[pi].hi;
+        std::vector<Id>& B = rings[pi + 1].lo;
+        const double zj = pieces[pi].z1;
+        auto pos = [&](Id v) { return Vec2(out.vertices[v].p.x, out.vertices[v].p.y); };
+        struct Hit {
+            size_t sa, sb;
+            double ta, tb;
+            Vec2 p;
+            Id va = kNone, vb = kNone;
+        };
+        std::vector<Hit> hits;
+        for (size_t s = 0; s < A.size(); ++s) {
+            const Vec2 a0 = pos(A[s]), da = pos(A[(s + 1) % A.size()]) - a0;
+            for (size_t t = 0; t < B.size(); ++t) {
+                const Vec2 b0 = pos(B[t]), db = pos(B[(t + 1) % B.size()]) - b0;
+                const double den = da.cross(db);
+                if (std::fabs(den) < 1e-300) continue;
+                const double u = (b0 - a0).cross(db) / den, v = (b0 - a0).cross(da) / den;
+                if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+                hits.push_back({s, t, u, v, a0 + da * u});
+            }
+        }
+        if (hits.size() % 2) return fail(err, "Two pieces of the part only graze each other: change a size a little.");
+        // Each crossing a vertex in both rings (an end of an edge it comes close to, else a new one in both edges).
+        for (Hit& H : hits) {
+            const Vec2 a0 = pos(A[H.sa]), a1 = pos(A[(H.sa + 1) % A.size()]);
+            const Vec2 b0 = pos(B[H.sb]), b1 = pos(B[(H.sb + 1) % B.size()]);
+            if ((H.p - a0).length() < near) H.va = A[H.sa];
+            else if ((H.p - a1).length() < near) H.va = A[(H.sa + 1) % A.size()];
+            if ((H.p - b0).length() < near) H.vb = B[H.sb];
+            else if ((H.p - b1).length() < near) H.vb = B[(H.sb + 1) % B.size()];
+            if (H.va == kNone && H.vb == kNone) H.va = H.vb = out.addVertexRaw(Vec3(H.p.x, H.p.y, zj));
+            else if (H.va == kNone) H.va = H.vb;
+            else if (H.vb == kNone) H.vb = H.va;
+        }
+        auto insert = [&](std::vector<Id>& ring, bool isA) {
+            std::vector<const Hit*> on;
+            for (const Hit& H : hits) {
+                const Id v = isA ? H.va : H.vb;
+                if (std::find(ring.begin(), ring.end(), v) == ring.end()) on.push_back(&H);
+            }
+            // Last edge first, furthest along first: the earlier indices stay put.
+            std::sort(on.begin(), on.end(), [&](const Hit* x, const Hit* y) {
+                const size_t sx = isA ? x->sa : x->sb, sy = isA ? y->sa : y->sb;
+                const double tx = isA ? x->ta : x->tb, ty = isA ? y->ta : y->tb;
+                return sx != sy ? sx > sy : tx > ty;
+            });
+            for (const Hit* H : on) {
+                const size_t s = isA ? H->sa : H->sb;
+                const Id v = isA ? H->va : H->vb;
+                const Id e = out.findEdge(ring[s], ring[(s + 1) % ring.size()]);
+                if (e != kNone) out.splitEdge(e, v);
+                ring.insert(ring.begin() + s + 1, v);
+            }
+        };
+        insert(A, true);
+        insert(B, false);
+        std::vector<Vec2> pa, pb;
+        for (Id v : A) pa.push_back(pos(v));
+        for (Id v : B) pb.push_back(pos(v));
+        if (hits.empty()) {
+            // One all inside the other: a ring between them, facing away from the bigger one's side.
+            const bool aOutside = !insidePoly(pb, pa[0]);
+            out.addFaceRaw(aOutside ? A : B, {aOutside ? B : A}, Vec3(0, 0, aOutside ? 1 : -1));
+            continue;
+        }
+        // In order along A.
+        std::vector<std::pair<size_t, size_t>> cross; // (index in A, index in B)
+        for (const Hit& H : hits)
+            cross.push_back({size_t(std::find(A.begin(), A.end(), H.va) - A.begin()), size_t(std::find(B.begin(), B.end(), H.vb) - B.begin())});
+        std::sort(cross.begin(), cross.end());
+        const size_t nx = cross.size(), na = A.size(), nb = B.size();
+        for (size_t k = 0; k < nx; ++k) {
+            const auto [ia, ib] = cross[k];
+            const auto [ja, jb] = cross[(k + 1) % nx];
+            std::vector<Id> loop;
+            for (size_t q = ia;; q = (q + 1) % na) {
+                if (loop.empty() || loop.back() != A[q]) loop.push_back(A[q]);
+                if (q == ja) break;
+            }
+            for (size_t q = jb;; q = (q + nb - 1) % nb) {
+                if (loop.back() != B[q]) loop.push_back(B[q]);
+                if (q == ib) break;
+            }
+            while (loop.size() > 1 && loop.front() == loop.back()) loop.pop_back();
+            if (loop.size() < 3) continue;
+            // A standing out beyond B here: the end of the piece below, facing up; else of the one above, down.
+            const Vec2 mid = (pa[ia] + pa[(ia + 1) % na]) * 0.5;
+            const bool aOut = !insidePoly(pb, mid);
+            out.addFaceRaw(loop, {}, Vec3(0, 0, aOut ? 1 : -1));
+        }
+    }
+    for (const auto& [a, c] : soft)
+        if (const Id e = out.findEdge(a, c); e != kNone) out.edges[e].soft = out.edges[e].smooth = true;
+    for (const auto& [a, c] : hard)
+        if (const Id e = out.findEdge(a, c); e != kNone) out.edges[e].soft = out.edges[e].smooth = false;
+    b.finish();
+    return true;
+}
+
+bool buildToothedShaft(const GearParams& p, double length, const std::vector<std::pair<double, double>>& bandsIn,
+                       double shaftRadius, int shaftSides, Mesh& out, GearInfo* info, std::string* err) {
+    if (p.kind != GearKind::Spur) return fail(err, "Only spur gears go along a shaft.");
+    if (!(length > 0)) return fail(err, "The part has no length.");
+    GearInfo gi;
+    std::string e;
+    if (spurGearOutline(p, nullptr, &gi, &e).empty()) return fail(err, e);
+    std::vector<std::pair<double, double>> bands;
+    for (auto [a, c] : bandsIn) {
+        a = std::clamp(a, 0.0, length);
+        c = std::clamp(c, 0.0, length);
+        if (c - a > 1e-6) bands.push_back({a, c});
+    }
+    if (bandsIn.empty()) bands.push_back({0, length});
+    std::sort(bands.begin(), bands.end());
+    std::vector<std::pair<double, double>> merged;
+    for (const auto& c : bands) {
+        if (!merged.empty() && c.first <= merged.back().second + 1e-6) merged.back().second = std::max(merged.back().second, c.second);
+        else merged.push_back(c);
+    }
+    if (merged.empty()) return fail(err, "No teeth: they would go nowhere along the part.");
+    std::vector<ShaftPiece> pieces;
+    double z = 0;
+    auto plain = [&](double z0, double z1) {
+        ShaftPiece s;
+        s.kind = ShaftPiece::Plain;
+        s.z0 = z0;
+        s.z1 = z1;
+        s.radius = shaftRadius;
+        s.sides = shaftSides;
+        pieces.push_back(s);
+    };
+    for (const auto& [a, c] : merged) {
+        if (a - z > 1e-6) plain(z, a);
+        ShaftPiece s;
+        s.kind = ShaftPiece::Gear;
+        s.z0 = pieces.empty() ? 0 : pieces.back().z1;
+        s.z1 = c;
+        s.gear = p;
+        pieces.push_back(s);
+        z = c;
+    }
+    if (length - z > 1e-6) plain(z, length);
+    pieces.back().z1 = length;
+    if (!buildShaft(pieces, p.bore / 2, p.boreSegments, out, err)) return false;
+    if (info) *info = gi;
+    return true;
 }
 
 } // namespace animus

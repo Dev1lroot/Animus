@@ -16,6 +16,7 @@
 #include "core/RoundCorners.h"
 #include "core/Rotors.h"
 #include "core/GearNotch.h"
+#include "core/GearAdapt.h"
 #include "core/ScrewThread.h"
 #include "core/Slicer.h"
 #include "core/Solids.h"
@@ -78,6 +79,451 @@ static void test(const char* name, const std::function<void()>& fn) {
 }
 
 int main() {
+    test("round parts piece by piece: helical teeth, threads, teeth between threads", [] {
+        const double mm = 0.001;
+        auto closed = [](const Mesh& m) {
+            std::string why;
+            const bool ok = isSolid(m, &why);
+            if (!ok) std::printf("    not solid: %s\n", why.c_str());
+            return ok;
+        };
+        // A helical gear: closed, and its teeth turned at the top by length × tan(helix) / pitch radius.
+        GearParams g;
+        g.module = 1 * mm;
+        g.teeth = 20;
+        g.helixAngle = 20;
+        g.faceWidth = 10 * mm;
+        g.bore = 5 * mm;
+        Mesh hel;
+        std::string err;
+        CHECK(buildGear(g, hel, nullptr, nullptr, &err));
+        CHECK(closed(hel));
+        // A tip's middle at the bottom and at the top.
+        auto tipAngle = [&](double z, double around) {   // (the middle of the tip about there: its points at the tip radius)
+            double sum = 0;
+            int n = 0;
+            for (const Vertex& v : hel.vertices) {
+                const double a = std::atan2(v.p.y, v.p.x);
+                if (std::fabs(v.p.z - z) < 1e-9 && std::hypot(v.p.x, v.p.y) > 10.999 * mm && std::fabs(a - around) < 0.12) {
+                    sum += a;
+                    ++n;
+                }
+            }
+            return n ? sum / n : 99.0;
+        };
+        const double twist = 10 * mm * std::tan(20 * kPi / 180) / (10 * mm);
+        CHECK(std::fabs(tipAngle(0, 0)) < 1e-6 && std::fabs(tipAngle(10 * mm, twist) - twist) < 1e-6);
+        // A worm: a 20° thread of pitch π m, plain shaft at both ends; and a lead screw (Tr 8 × 1.5) with gear teeth
+        // in the middle.
+        ShaftPiece plainLo, worm, plainHi;
+        plainLo.kind = plainHi.kind = ShaftPiece::Plain;
+        plainLo.radius = plainHi.radius = 4 * mm;
+        plainLo.z0 = 0;
+        plainLo.z1 = 5 * mm;
+        worm.kind = ShaftPiece::Thread;
+        worm.z0 = 5 * mm;
+        worm.z1 = 25 * mm;
+        worm.radius = 5 * mm;
+        worm.thread.pitch = kPi * mm;
+        worm.thread.depth = 2.25 * mm;
+        worm.thread.flankAngle = 20;
+        worm.thread.pitchLine = 1.25 / 2.25;
+        plainHi.z0 = 25 * mm;
+        plainHi.z1 = 30 * mm;
+        Mesh w;
+        CHECK(buildShaft({plainLo, worm, plainHi}, 1 * mm, 24, w, &err));
+        CHECK(closed(w));
+        for (int starts : {1, 2}) {
+            ShaftPiece t1, gear, t2;
+            t1.kind = t2.kind = ShaftPiece::Thread;
+            t1.radius = t2.radius = 4 * mm;
+            t1.thread.pitch = t2.thread.pitch = 1.5 * mm;
+            t1.thread.depth = t2.thread.depth = 0.75 * mm;
+            t1.thread.starts = t2.thread.starts = starts;
+            t1.z0 = 0;
+            t1.z1 = 20 * mm;
+            gear.kind = ShaftPiece::Gear;
+            gear.z0 = 20 * mm;
+            gear.z1 = 26 * mm;
+            gear.gear.module = 0.5 * mm;
+            gear.gear.teeth = 16;
+            gear.gear.helixAngle = starts == 2 ? -15 : 0;
+            t2.z0 = 26 * mm;
+            t2.z1 = 50 * mm;
+            Mesh ls;
+            CHECK(buildShaft({t1, gear, t2}, 0, 0, ls, &err));
+            CHECK(closed(ls));
+        }
+    });
+
+    test("make gears: a worm and its wheel, slanted gears, a lead screw", [] {
+        auto cylinder = [](double r, double h, int sides) {
+            PrimitiveParams p;
+            p.kind = PrimitiveKind::Cylinder;
+            p.radius = r;
+            p.height = h;
+            p.segments = sides;
+            Mesh m;
+            CHECK(buildPrimitive(p, m));
+            return m;
+        };
+        const double mm = 0.001;
+        ModelState st;
+        auto addDef = [&](const char* name, Mesh m) {
+            ComponentDef d;
+            d.name = name;
+            d.mesh = std::move(m);
+            st.defs.push_back(std::move(d));
+            return (Id)st.defs.size() - 1;
+        };
+        auto place = [&](Id def, const Mat4& xf) {
+            Instance in;
+            in.def = def;
+            in.xf = xf;
+            st.instances.push_back(in);
+            return (Id)st.instances.size() - 1;
+        };
+        // A wheel (R 15, 6 thick, axis Z) and a rod (R 5, 40 long) across it along X, 0.3 mm too far.
+        const Id iWheel = place(addDef("Wheel", cylinder(15 * mm, 6 * mm, 48)), Mat4::translation({0, 0, -3 * mm}) * Mat4::rotation({0, 0, 1}, 0.2));
+        const Id iWorm = place(addDef("Worm", cylinder(5 * mm, 40 * mm, 32)),
+                               Mat4::translation({-20 * mm, 20.3 * mm, 0.4 * mm}) * Mat4::rotation({0, 1, 0}, kPi / 2) * Mat4::rotation({0, 0, 1}, 0.9));
+        // Two gears side by side (R 12, R 9), and a rod (R 4, 60 long) along the first: a lead screw.
+        const Id iA = place(addDef("A", cylinder(12 * mm, 8 * mm, 40)), Mat4::translation({0, -60 * mm, 0}));
+        const Id iB = place(addDef("B", cylinder(9 * mm, 8 * mm, 32)), Mat4::translation({21 * mm, -60 * mm, 0}) * Mat4::rotation({0, 0, 1}, 0.5));
+        const Id iL = place(addDef("Lead", cylinder(4 * mm, 60 * mm, 32)), Mat4::translation({-16 * mm, -60 * mm, -20 * mm}));
+        GearUpOptions o;
+        o.module = 1 * mm;
+        o.helixAngle = 20;
+        o.backlash = 0.06 * mm;
+        o.roles[iL] = GearRole::LeadScrew;
+        GearUpPlan plan;
+        std::string err;
+        CHECK(planGears(st, {iWheel, iWorm, iA, iB, iL}, o, plan, &err));
+        if (!err.empty()) std::printf("    %s\n", err.c_str());
+        auto part = [&](Id inst) -> const GearUpPart& {
+            for (const GearUpPart& P : plan.parts)
+                if (P.instance == inst) return P;
+            return plan.parts.front();
+        };
+        const GearUpPart &W = part(iWorm), &H = part(iWheel), &A = part(iA), &B = part(iB), &L = part(iL);
+        CHECK(W.role == GearRole::Worm && H.role == GearRole::WormWheel && A.role == GearRole::Gear && L.role == GearRole::LeadScrew);
+        CHECK(H.teeth == 30 && W.starts == 1 && std::fabs(W.pitch - kPi * mm) < 1e-12);
+        CHECK(std::fabs(W.leadAngle - std::atan(0.1) * 180 / kPi) < 1e-9);
+        CHECK(std::fabs(W.move.length() - 0.3 * mm) < 1e-9 || std::fabs(H.move.length() - 0.3 * mm) < 1e-9);
+        CHECK(std::fabs(std::fabs(H.speed / W.speed) - 1.0 / 30) < 1e-9);
+        CHECK(std::fabs(L.pitch - 1.5 * mm) < 1e-12 && L.teeth == 8);
+        CHECK(std::fabs(std::fabs(L.speed / A.speed) - 24.0 / 8) < 1e-9);
+        // Slanted the other way from each other; the wheel as the worm.
+        CHECK(A.bands.size() == 1 && B.bands.size() == 1 && A.bands[0].helix == -B.bands[0].helix && std::fabs(A.bands[0].helix) == 20);
+        CHECK(H.bands.size() == 1 && std::fabs(H.bands[0].helix - W.leadAngle) < 1e-9);
+        CHECK(W.bands.size() == 1 && W.bands[0].worm);
+        // The lead screw: threads either side of its teeth, even with teeth all along the others.
+        CHECK(L.pieces.size() == 3 && L.pieces[0].kind == ShaftPiece::Thread && L.pieces[1].kind == ShaftPiece::Gear &&
+              L.pieces[2].kind == ShaftPiece::Thread);
+        {
+            GearUpOptions w = o;
+            w.wholeLength = true;
+            GearUpPlan pw;
+            CHECK(planGears(st, {iWheel, iWorm, iA, iB, iL}, w, pw, &err));
+            for (const GearUpPart& P : pw.parts)
+                if (P.instance == iL)
+                    CHECK(P.pieces.size() == 3 && P.pieces[0].kind == ShaftPiece::Thread && P.pieces[2].kind == ShaftPiece::Thread);
+                else if (P.instance == iB)
+                    CHECK(P.pieces.size() == 1 && P.pieces[0].kind == ShaftPiece::Gear);
+            // Left on Automatic, the long rod is a gear, and the notes say how to make it an actuator.
+            GearUpOptions a = o;
+            a.roles.clear();
+            GearUpPlan pa;
+            CHECK(planGears(st, {iA, iL}, a, pa, &err));
+            bool hinted = false;
+            for (const std::string& s : pa.notes) hinted |= s.find("Lead is a long rod: to make it an actuator") != std::string::npos;
+            CHECK(hinted);
+        }
+        bool notedWorm = false, notedLead = false;
+        for (const std::string& s : plan.notes) {
+            notedWorm |= s.find("once every 30 turns") != std::string::npos;
+            notedLead |= s.find("travels 1.5 mm per turn") != std::string::npos;
+        }
+        CHECK(notedWorm && notedLead);
+
+        ModelState after = st;
+        CHECK(applyGears(after, plan, &err));
+        for (const GearUpPart& P : plan.parts) {
+            std::string why;
+            const bool ok = isSolid(after.defs[P.def].mesh, &why);
+            if (!ok) std::printf("    %s not solid: %s\n", P.name.c_str(), why.c_str());
+            CHECK(ok);
+        }
+        // Turning at their speeds, slice by slice along them, the teeth of gears side by side never go into each
+        // other (their outlines, slanted as built, at 9 heights).
+        auto turned = [&](const GearUpPart& X, double t) {
+            const Vec3 c = X.base + X.move;
+            return Mat4::translation(c) * Mat4::rotation(X.axis, t * X.speed) * Mat4::translation(c * -1.0) * after.instances[X.instance].xf;
+        };
+        auto slice = [&](const GearUpPart& X, double z, double t, std::vector<Vec2>& w) {
+            w.clear();
+            const double zd = z - (X.base + X.move).z; // (axes along +Z, not scaled)
+            for (const ShaftPiece& c : X.pieces) {
+                if (c.kind != ShaftPiece::Gear || zd < c.z0 || zd > c.z1) continue;
+                const double r = c.gear.module * c.gear.teeth / 2, a = std::tan(c.gear.helixAngle * kPi / 180) / r * zd;
+                const Mat4 xf = turned(X, t);
+                for (const Vec2& q0 : spurGearOutline(c.gear)) {
+                    const Vec2 q(q0.x * std::cos(a) - q0.y * std::sin(a), q0.x * std::sin(a) + q0.y * std::cos(a));
+                    const Vec3 L = X.shape.base + X.shape.ref * q.x + X.shape.axis.cross(X.shape.ref) * q.y + X.shape.axis * zd;
+                    const Vec3 W = xf.transformPoint(L);
+                    w.push_back({W.x, W.y});
+                }
+            }
+            return !w.empty();
+        };
+        auto inside2 = [](const std::vector<Vec2>& poly, Vec2 q) {
+            bool c = false;
+            for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+                if (((poly[i].y > q.y) != (poly[j].y > q.y)) &&
+                    (q.x < (poly[j].x - poly[i].x) * (q.y - poly[i].y) / (poly[j].y - poly[i].y) + poly[i].x))
+                    c = !c;
+            return c;
+        };
+        double deepest2 = 0;
+        for (const auto& [p, q] : {std::make_pair(&A, &B), std::make_pair(&A, &L)})
+            for (int step = 0; step < 16; ++step)
+                for (int h = 0; h <= 8; ++h) {
+                    const double t = 2 * kPi * step / 16 / 8, z = (0.2 + 7.6 * h / 8) * mm;
+                    std::vector<Vec2> P2, Q2;
+                    if (!slice(*p, z, t, P2) || !slice(*q, z, t, Q2)) continue;
+                    for (const auto* pq : {&P2, &Q2})
+                        for (const Vec2& v : *pq) {
+                            const auto& other = pq == &P2 ? Q2 : P2;
+                            if (!inside2(other, v)) continue;
+                            double d = 1e9;
+                            for (size_t i = 0; i < other.size(); ++i) {
+                                const Vec2 s0 = other[i], dd = other[(i + 1) % other.size()] - s0;
+                                const double u = std::clamp((v - s0).dot(dd) / dd.dot(dd), 0.0, 1.0);
+                                d = std::min(d, (s0 + dd * u - v).length());
+                            }
+                            deepest2 = std::max(deepest2, d);
+                        }
+                }
+        if (deepest2 > 1e-6) std::printf("    slanted teeth into each other: %g mm\n", deepest2 / mm);
+        CHECK(deepest2 < 1e-6);
+        // The worm and its wheel: turning together, the wheel's teeth (all their points) never go into the worm's
+        // thread (as it is meant to be: its profile along its helix) by more than 2 % of a tooth.
+        const ShaftPiece* thr = nullptr;
+        for (const ShaftPiece& c : W.pieces)
+            if (c.kind == ShaftPiece::Thread) thr = &c;
+        CHECK(thr != nullptr);
+        double wormDeepest = 0;
+        if (thr) {
+            const ThreadForm& T = thr->thread;
+            const double f = T.depth * std::tan(T.flankAngle * kPi / 180) / T.pitch, cr = 0.5 - 2 * f * (1 - T.pitchLine),
+                         g = 1 - cr - 2 * f;
+            auto height = [&](double u) { // 0 root .. 1 crest, u in pitches
+                u -= std::floor(u);
+                if (u < g) return 0.0;
+                if (u < g + f) return (u - g) / f;
+                if (u < g + f + cr) return 1.0;
+                return 1 - (u - g - f - cr) / f;
+            };
+            const int hd = T.leftHand ? -1 : 1;
+            for (int step = 0; step < 24; ++step) {
+                const double t = 2 * kPi * step / 24 / std::fabs(W.speed); // a turn of the worm
+                const Mat4 xh = turned(H, t), xwInv = turned(W, t).inverted();
+                for (const Vertex& v : after.defs[H.def].mesh.vertices) {
+                    const Vec3 w = xh.transformPoint(v.p), c = H.base + H.move;
+                    if (((w - c) - H.axis * (w - c).dot(H.axis)).length() < H.pitchRadius - 1.25 * mm) continue;
+                    const Vec3 q = xwInv.transformPoint(w) - W.shape.base;
+                    const double zd = q.dot(W.shape.axis), x = q.dot(W.shape.ref), y = q.dot(W.shape.axis.cross(W.shape.ref));
+                    if (zd < thr->z0 || zd > thr->z1) continue;
+                    const double th = std::atan2(y, x), r = std::hypot(x, y);
+                    const double u = (zd - T.phase * T.pitch - hd * T.starts * T.pitch * th / (2 * kPi)) / T.pitch;
+                    const double surface = thr->radius - T.depth * (1 - height(u));
+                    wormDeepest = std::max(wormDeepest, surface - r);
+                }
+            }
+        }
+        std::printf("    wheel teeth into the worm: at most %.4f mm\n", wormDeepest / mm);
+        CHECK(wormDeepest < 0.02 * mm);
+        CHECK(after.instances[iWorm].xf.transformPoint(Vec3()).y > 0); // (it stayed on its side)
+    });
+
+    test("gears from touching round parts", [] {
+        // A disc, a rod upside down and a tube placed by eye around it (a little off), one of them scaled; a box and
+        // a far rod also selected. They become gears of one tooth size that mesh, and keep meshing as they turn.
+        auto cylinder = [](double r, double h, int sides) {
+            PrimitiveParams p;
+            p.kind = PrimitiveKind::Cylinder;
+            p.radius = r;
+            p.height = h;
+            p.segments = sides;
+            Mesh m;
+            CHECK(buildPrimitive(p, m));
+            return m;
+        };
+        auto tube = [](double r, double hole, double h, int sides) {
+            Mesh m;
+            std::vector<Id> o0, o1, i0, i1;
+            for (int k = 0; k < sides; ++k) {
+                const double a = 2 * kPi * k / sides;
+                o0.push_back(m.addVertex({r * std::cos(a), r * std::sin(a), 0}));
+                o1.push_back(m.addVertex({r * std::cos(a), r * std::sin(a), h}));
+                i0.push_back(m.addVertex({hole * std::cos(a), hole * std::sin(a), 0}));
+                i1.push_back(m.addVertex({hole * std::cos(a), hole * std::sin(a), h}));
+            }
+            m.addFaceRaw(o0, {i0}, {0, 0, -1});
+            m.addFaceRaw(o1, {i1}, {0, 0, 1});
+            for (int k = 0; k < sides; ++k) {
+                const int j = (k + 1) % sides;
+                const double a = 2 * kPi * (k + 0.5) / sides;
+                m.addFaceRaw({o0[k], o0[j], o1[j], o1[k]}, {}, {std::cos(a), std::sin(a), 0});
+                m.addFaceRaw({i0[k], i0[j], i1[j], i1[k]}, {}, {-std::cos(a), -std::sin(a), 0});
+            }
+            return m;
+        };
+        const double mm = 0.001;
+        ModelState st;
+        auto addDef = [&](const char* name, Mesh m) {
+            ComponentDef d;
+            d.name = name;
+            d.mesh = std::move(m);
+            st.defs.push_back(std::move(d));
+            return (Id)st.defs.size() - 1;
+        };
+        auto place = [&](Id def, const Mat4& xf) {
+            Instance in;
+            in.def = def;
+            in.xf = xf;
+            st.instances.push_back(in);
+            return (Id)st.instances.size() - 1;
+        };
+        const Id disc = addDef("Disc", cylinder(10 * mm, 8 * mm, 32));
+        const Id rod = addDef("Rod", cylinder(6 * mm, 40 * mm, 24));
+        const Id ring = addDef("Ring", tube(7.5 * mm, 1.5 * mm, 3 * mm, 40)); // placed twice as big: R 15, hole 3
+        PrimitiveParams bp;
+        bp.kind = PrimitiveKind::Box;
+        bp.width = bp.depth = bp.height = 10 * mm;
+        Mesh boxMesh;
+        CHECK(buildPrimitive(bp, boxMesh));
+        const Id box = addDef("Box", std::move(boxMesh));
+        const double rodAt = 40 * kPi / 180, ringAt = 200 * kPi / 180;
+        const Id iDisc = place(disc, Mat4::rotation({0, 0, 1}, 0.3));
+        // The rod upside down (its axis -Z), from z = 30 down to -10, 0.3 mm too far out.
+        const Id iRod = place(rod, Mat4::translation(Vec3(std::cos(rodAt), std::sin(rodAt), 0) * (16.3 * mm) + Vec3(0, 0, 30 * mm)) *
+                                       Mat4::rotation({1, 0, 0}, kPi) * Mat4::rotation({0, 0, 1}, 1.1));
+        const Id iRing = place(ring, Mat4::translation(Vec3(std::cos(ringAt), std::sin(ringAt), 0) * (24.8 * mm) + Vec3(0, 0, 2 * mm)) *
+                                         Mat4::rotation({0, 0, 1}, 0.7) * Mat4::scale({2, 2, 2}));
+        const Id iBox = place(box, Mat4::translation({0, 50 * mm, 0}));
+        const Id iFar = place(rod, Mat4::translation({0, -80 * mm, 0}));
+        RoundShape rs;
+        CHECK(findRoundShape(st.defs[ring].mesh, rs));
+        CHECK(std::fabs(rs.radius - 7.5 * mm) < 1e-9 && std::fabs(rs.bore - 1.5 * mm) < 1e-9 && std::fabs(rs.length - 3 * mm) < 1e-9);
+        CHECK(!findRoundShape(st.defs[box].mesh, rs));
+
+        GearUpOptions o;
+        o.module = 1 * mm;
+        GearUpPlan plan;
+        std::string err;
+        CHECK(planGears(st, {iDisc, iRod, iRing, iBox, iFar}, o, plan, &err));
+        auto part = [&](Id inst) -> const GearUpPart& {
+            for (const GearUpPart& P : plan.parts)
+                if (P.instance == inst) return P;
+            return plan.parts.front();
+        };
+        CHECK(part(iDisc).teeth == 20 && part(iRod).teeth == 12 && part(iRing).teeth == 30);
+        CHECK(part(iDisc).anchor == false && part(iRing).anchor); // the most teeth stays put
+        CHECK(part(iBox).group < 0 && part(iFar).group < 0);
+        CHECK(plan.notes.size() >= 2);
+        // ring -> disc -> rod: same way as the ring; the rod is upside down, so the other way about its own axis
+        CHECK(std::fabs(part(iRod).speed + (30.0 / 20) * (20.0 / 12)) < 1e-9);
+        CHECK(!plan.fitting.empty() || !plan.possible.empty());
+        // The rod gets teeth only where the disc is (z 0..8 of 40, and a tooth size more each way).
+        CHECK(part(iRod).bands.size() == 1);
+        CHECK(applyGears(st, plan, &err));
+
+        // Every definition is closed: each edge between exactly two faces.
+        for (Id d : {disc, rod, ring}) {
+            const Mesh& m = st.defs[d].mesh;
+            std::map<std::pair<Id, Id>, int> use;
+            for (const Face& F : m.faces) {
+                if (!F.alive) continue;
+                std::vector<std::vector<Id>> loops = F.holes;
+                loops.push_back(F.outer);
+                for (const auto& L : loops)
+                    for (size_t i = 0; i < L.size(); ++i) use[{std::min(L[i], L[(i + 1) % L.size()]), std::max(L[i], L[(i + 1) % L.size()])}]++;
+            }
+            int bad = 0;
+            for (const auto& [e, n] : use) bad += n != 2;
+            CHECK(bad == 0);
+        }
+        // The rod: plain (radius 6) at its ends, teeth (tips at 7) in the band.
+        {
+            const Mesh& m = st.defs[rod].mesh;
+            // (Upside down from z 30 to -10: the disc's z 0..8 is the rod's own 22..30.)
+            double rEnd = 0, rTip = 0;
+            for (const Vertex& v : m.vertices) {
+                const double r = std::hypot(v.p.x, v.p.y);
+                if (v.p.z < 15 * mm) rEnd = std::max(rEnd, r);
+                rTip = std::max(rTip, r);
+            }
+            CHECK(std::fabs(rTip - 7 * mm) < 1e-6);
+            CHECK(std::fabs(rEnd - 6 * mm) < 1e-6);
+            const GearUpPart& R = part(iRod);
+            const double z0 = R.shape.base.z + R.shape.axis.z * R.bands[0].z0, z1 = R.shape.base.z + R.shape.axis.z * R.bands[0].z1;
+            CHECK(std::fabs(std::min(z0, z1) - 21 * mm) < 1e-9 && std::fabs(std::max(z0, z1) - 31 * mm) < 1e-9);
+        }
+        // Centre distances exact, and the teeth never run into each other while turning at their speeds.
+        const Vec3 A(0, 0, 1);
+        auto outline = [&](const GearUpPart& P, double turn) {
+            const Mat4& xf = st.instances[P.instance].xf;
+            const Vec3 c = xf.transformPoint(P.shape.base);
+            const Mat4 R = Mat4::translation(c) * Mat4::rotation(P.axis, turn * P.speed) *
+                           Mat4::translation(c * -1.0);
+            std::vector<Vec2> w;
+            for (const Vec2& q : spurGearOutline(P.gear)) {
+                const Vec3 L = P.shape.base + P.shape.ref * q.x + P.shape.axis.cross(P.shape.ref) * q.y;
+                const Vec3 W = R.transformPoint(xf.transformPoint(L));
+                w.push_back({W.x, W.y});
+            }
+            return w;
+        };
+        auto inside = [](const std::vector<Vec2>& poly, Vec2 q) {
+            bool c = false;
+            for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+                if (((poly[i].y > q.y) != (poly[j].y > q.y)) &&
+                    (q.x < (poly[j].x - poly[i].x) * (q.y - poly[i].y) / (poly[j].y - poly[i].y) + poly[i].x))
+                    c = !c;
+            return c;
+        };
+        for (const GearUpPair& pr : plan.pairs) {
+            const Vec3 a = st.instances[plan.parts[pr.a].instance].xf.transformPoint(plan.parts[pr.a].shape.base);
+            const Vec3 b = st.instances[plan.parts[pr.b].instance].xf.transformPoint(plan.parts[pr.b].shape.base);
+            CHECK(std::fabs(std::hypot(a.x - b.x, a.y - b.y) - pr.target) < 1e-9);
+        }
+        double deepest = 0;
+        for (int step = 0; step <= 30; ++step) {
+            const double turn = step * 2 * kPi / 30 / 10;
+            for (const GearUpPair& pr : plan.pairs) {
+                const auto P = outline(plan.parts[pr.a], turn), Q = outline(plan.parts[pr.b], turn);
+                for (const auto* pq : {&P, &Q})
+                    for (const Vec2& q : *pq) {
+                        const auto& other = pq == &P ? Q : P;
+                        if (!inside(other, q)) continue;
+                        double d = 1e9;
+                        for (size_t i = 0; i < other.size(); ++i) {
+                            const Vec2 s0 = other[i], dd = other[(i + 1) % other.size()] - s0;
+                            const double t = std::clamp((q - s0).dot(dd) / dd.dot(dd), 0.0, 1.0);
+                            d = std::min(d, (s0 + dd * t - q).length());
+                        }
+                        deepest = std::max(deepest, d);
+                    }
+            }
+        }
+        // (12 teeth are undercut a little: a hundredth of the tooth size.)
+        CHECK(deepest < 0.02 * mm);
+        // Nothing that fits and nothing selected: plain words.
+        GearUpPlan none;
+        CHECK(!planGears(st, {iBox, iFar}, o, none, &err) && !err.empty());
+    });
+
     test("primitives sized by an edge", [] {
         // Every edge of a Platonic solid, and the base edges of a cylinder or cone, come out as long as asked.
         for (PrimitiveKind k : {PrimitiveKind::Tetrahedron, PrimitiveKind::Octahedron, PrimitiveKind::Dodecahedron,

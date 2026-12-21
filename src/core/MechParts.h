@@ -95,6 +95,15 @@ struct GearParams {
     // count makes a 45° miter pair). faceWidth is then measured along the
     // cone, 0 = a third of the cone distance.
     int mateTeeth = 0;
+    // Spur gears and racks: how deep the teeth are, as a share of the standard tooth (1 × module above the pitch
+    // line, 1.25 × module below). Under 1 makes stub teeth, stronger and easier to print; gears that mesh need the
+    // same. Bevel gears are always standard.
+    double toothDepth = 1;
+    // Spur gears: teeth along a helix at this angle to the axis, degrees (0: straight; + right hand, - left hand).
+    // The module and the tooth outline are then those of the end face (transverse), so a helical gear is as big as
+    // a straight one of the same module and teeth; pressureAngle is in the plane square to the teeth (normal).
+    // Gears on parallel shafts mesh with the same angle of the other hand.
+    double helixAngle = 0;
 };
 
 struct GearInfo {
@@ -139,5 +148,43 @@ double gearCentreDistance(double module, int teethA, int teethB);
 // when the two cannot mesh (different module or pressure angle, two racks, a
 // bevel gear with anything but the mate it was made for).
 bool gearMeshPlacement(const GearParams& a, const GearParams& b, Mat4& out, std::string* err = nullptr);
+
+// A thread's shape: its pitch and depth (meters), the flanks' angle to the square of the axis (degrees: 15 for a
+// trapezoidal ISO 2904 thread, 20 for a worm), where its pitch line is (share of the depth from the root: there
+// ridge and groove are equally wide), its starts and hand, and where it begins (in pitches along Z).
+struct ThreadForm {
+    double pitch = 0.002, depth = 0.001;
+    double flankAngle = 15, pitchLine = 0.5;
+    int starts = 1;
+    bool leftHand = false;
+    double phase = 0;
+};
+bool threadFormOk(const ThreadForm& t, std::string* err = nullptr);
+// Where a groove's middle is along one pitch (share of the pitch, as `phase` counts it), at angle 0.
+double threadGapCentre(const ThreadForm& t);
+
+// One piece of a round part along Z: a plain round of `radius`, gear teeth (a spur gear's outline, helical if it
+// says so, turned by `phase` radians at z = 0), or a thread (its crests at `radius`). `sides`: pieces round a
+// plain piece or a thread.
+struct ShaftPiece {
+    enum Kind { Plain, Gear, Thread };
+    Kind kind = Plain;
+    double z0 = 0, z1 = 0;
+    double radius = 0;
+    int sides = 48;
+    GearParams gear;
+    double phase = 0;
+    ThreadForm thread;
+};
+// Builds the pieces, one after the other along Z, as one closed solid with a hole of `bore` radius all through
+// (0: none). Where two pieces meet, what of either stands out beyond the other gets a flat end.
+bool buildShaft(const std::vector<ShaftPiece>& pieces, double bore, int boreSides, Mesh& out, std::string* err = nullptr);
+
+// A round part with teeth where it meets other gears: the spur gear `p` along Z from 0 to `length`, toothed only
+// within `bands` (Z ranges; empty: all along) and between them a plain round shaft of `shaftRadius` with
+// `shaftSides` sides, which keeps the part as it was there. p.bore runs all through; p.faceWidth is not used.
+// Tooth 0 points along +X, as in buildGear.
+bool buildToothedShaft(const GearParams& p, double length, const std::vector<std::pair<double, double>>& bands,
+                       double shaftRadius, int shaftSides, Mesh& out, GearInfo* info = nullptr, std::string* err = nullptr);
 
 } // namespace animus
