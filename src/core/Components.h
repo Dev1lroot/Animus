@@ -23,10 +23,13 @@ namespace animus {
 
 // Transform an instance is drawn and picked with (accounts for an open component).
 Mat4 instanceWorldXf(const ModelState& st, Id inst);
+// These measure every vertex: milliseconds on a mesh of a million triangles. kept: a big mesh's box is remembered (by
+// its revision and where it stands), for what asks at every frame; not in the middle of an edit, before the mesh has
+// its new revision.
 // World-space bounding box of an instance; false if its definition is empty.
-bool instanceBounds(const ModelState& st, Id inst, Vec3& mn, Vec3& mx);
+bool instanceBounds(const ModelState& st, Id inst, Vec3& mn, Vec3& mx, bool kept = false);
 // The 8 corners of an instance's box in its definition's own axes, in world space.
-bool instanceBoxCorners(const ModelState& st, Id inst, Vec3 corners[8]);
+bool instanceBoxCorners(const ModelState& st, Id inst, Vec3 corners[8], bool kept = false);
 // One placement of a definition, anywhere in the hierarchy.
 struct PlacedInstance {
     Id inst = kNone, def = kNone;
@@ -38,7 +41,7 @@ struct PlacedInstance {
 // Every visible placement, parents before children, the open instance included.
 std::vector<PlacedInstance> placedInstances(const ModelState& st);
 // Bounds of the definition's geometry and all inside it, in its own coordinates.
-void definitionBounds(const ModelState& st, Id def, Vec3& mn, Vec3& mx, bool& any);
+void definitionBounds(const ModelState& st, Id def, Vec3& mn, Vec3& mx, bool& any, bool kept = false);
 // The definitions directly inside this one, or anything further down, reach `to`.
 bool definitionContains(const ModelState& st, Id def, Id to);
 // Could an instance of def go into what is being edited? Not into itself.
@@ -46,7 +49,7 @@ bool canPlaceInActive(const ModelState& st, Id def);
 // The instances that are inside a definition.
 std::vector<Id> childrenOf(const ModelState& st, Id def);
 // Bounds of the top-level geometry and every visible instance.
-void modelBounds(const ModelState& st, Vec3& mn, Vec3& mx, bool& any);
+void modelBounds(const ModelState& st, Vec3& mn, Vec3& mx, bool& any, bool kept = false);
 int instanceCount(const ModelState& st, Id def);
 
 // Copies faces/edges of src (every alive one when both sets are null; faces

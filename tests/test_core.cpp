@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Headless tests for the geometry kernel.
+#include "core/BodyFile.h"
 #include "core/Animation.h"
 #include "core/Blueprint.h"
 #include "core/HiddenLines.h"
@@ -5184,6 +5185,112 @@ int main() {
             std::printf("    union volume %.4f (want 15)\n", v);
             CHECK(std::fabs(v - 15) < 1e-6); // 8 + 8 - the 1 m overlap
         });
+        test("effects: solidify fills a missing side and removes a fin, every other face kept", [&] {
+            Mesh m;
+            triBox(m, Vec3(0, 0, 0), Vec3(2, 2, 2));
+            for (Id f = 0; f < (Id)m.faces.size(); ++f)
+                if (m.faces[f].alive && m.faces[f].normal.z > 0.9) m.eraseFace(f);   // (no lid)
+            m.touch();
+            const Id a = m.findVertex(Vec3(2, 0, 0)), b = m.findVertex(Vec3(2, 0, 2));
+            m.addFaceRaw({a, b, m.addVertexRaw(Vec3(3, -1, 1))}, {});   // (a third face on an edge)
+            EffectResult r;
+            std::string err;
+            CHECK(effectSolidify(m, allFaces(m), SolidifyParams{}, &r, &err));
+            CHECK(isSolid(m) && std::fabs(solidVolume(m) - 8) < 1e-6 && m.aliveFaceCount() == 11);
+            CHECK(r.note.rfind("repaired", 0) == 0 && r.faces.size() == 11);
+            for (Id f : r.faces) CHECK(m.faces[f].normal.dot(m.faceInteriorPoint(f) - Vec3(1, 1, 1)) > 0);
+        });
+        test("effects: solidify wraps what can't be repaired in a closed skin, tight and sharp", [&] {
+            // A box and a ball of triangles that don't meet: each drawn in a little towards its middle.
+            Mesh whole, m;
+            triBox(whole, Vec3(0, 0, 0), Vec3(2, 1, 1));
+            effectSubdivide(whole, allFaces(whole), 12);
+            PrimitiveParams sp;
+            sp.kind = PrimitiveKind::Sphere, sp.radius = 0.4, sp.segments = 64, sp.rings = 32;
+            Mesh ball;
+            buildPrimitive(sp, ball);
+            appendMesh(whole, ball, Mat4::translation(Vec3(1, 0.5, 0.8)));   // (it stands on its lowest point)
+            for (Id f = 0; f < (Id)whole.faces.size(); ++f) {
+                if (!whole.faces[f].alive) continue;
+                std::vector<Id> loop;
+                const Vec3 c = whole.faceInteriorPoint(f);
+                for (Id v : whole.faces[f].outer) loop.push_back(m.addVertexRaw(whole.pos(v) + (c - whole.pos(v)) * 0.04));
+                const Id g = m.addFaceRaw(loop, {}, whole.faces[f].normal);
+                m.faces[g].front.material = c.z > 1.0001 ? 1 : 0;
+            }
+            m.touch();
+            CHECK(!isSolid(m));
+            EffectResult r;
+            std::string err;
+            Mesh s = m;
+            SolidifyParams p;
+            CHECK(effectSolidify(s, allFaces(s), p, &r, &err) && isSolid(s) && r.note.find("skin") != std::string::npos);
+            // the box, and the ball's part over it (a cap 0.6 high)
+            const double want = 2 + kPi * 0.36 * (1.2 - 0.6) / 3, v = solidVolume(s);
+            std::printf("    wrapped: %d faces to %d, volume %.4f (want %.4f)\n", m.aliveFaceCount(), s.aliveFaceCount(), want, v);
+            CHECK(std::fabs(v - want) < want * 0.01 && s.aliveFaceCount() < m.aliveFaceCount());
+            Vec3 mn, mx;
+            bool any;
+            s.bounds(mn, mx, any);
+            CHECK((mn - Vec3(0, 0, 0)).length() < 0.006 && std::fabs(mx.x - 2) < 0.004 && std::fabs(mx.y - 1) < 0.004);   // (corners sharp: a cell is 16 mm)
+            bool top = true;
+            for (Id f : r.faces) {
+                const Vec3 c = s.faceInteriorPoint(f);
+                if (c.z > 1.1) top = top && s.faces[f].front.material == 1;
+                if (c.z < 0.9) top = top && s.faces[f].front.material == 0;
+            }
+            CHECK(top);   // (each part keeps its material)
+            // the same again, the same to the last number
+            Mesh s2 = m;
+            CHECK(effectSolidify(s2, allFaces(s2), p, nullptr, &err) && s2.vertices.size() == s.vertices.size() && s2.faces.size() == s.faces.size());
+            // asked for: the hull
+            p.method = SolidifyParams::Convex;
+            Mesh h = m;
+            CHECK(effectSolidify(h, allFaces(h), p, &r, &err) && isSolid(h) && solidVolume(h) > v && solidVolume(h) < 2 * 1 * 1.61);
+            // repair only: as it is told
+            p.method = SolidifyParams::Repair;
+            Mesh k = m;
+            effectSolidify(k, allFaces(k), p, nullptr, &err);
+            CHECK(!isSolid(k));
+        });
+        test("effects: solidify makes a solid of anything: random triangles, cells that touch at corners, a sheet", [&] {
+            uint32_t seed = 1;
+            auto rnd = [&] { return double((seed = seed * 1664525u + 1013904223u) >> 8) / double(1u << 24); };
+            for (int round = 0; round < 8; ++round) {
+                Mesh m;
+                for (int i = 0; i < 20 + round * 60; ++i) {
+                    const Vec3 c(rnd(), rnd(), rnd());
+                    std::vector<Id> loop;
+                    for (int k = 0; k < 3; ++k) loop.push_back(m.addVertexRaw(c + Vec3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * (round % 2 ? 0.3 : 1.2)));
+                    m.addFaceRaw(loop, {});
+                }
+                m.touch();
+                std::string err;
+                SolidifyParams p;
+                p.detail = 64;
+                p.method = round < 4 ? SolidifyParams::Automatic : SolidifyParams::Wrap;
+                CHECK(effectSolidify(m, allFaces(m), p, nullptr, &err) && isSolid(m));
+            }
+            Mesh c;
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    for (int k = 0; k < 4; ++k)
+                        if ((i + j + k) % 2) triBox(c, Vec3(i, j, k), Vec3(i + 1, j + 1, k + 1));
+            std::string err;
+            SolidifyParams p;
+            p.detail = 48, p.method = SolidifyParams::Wrap;
+            CHECK(effectSolidify(c, allFaces(c), p, nullptr, &err) && isSolid(c));
+            Mesh s;
+            rect(s, 0, 0, 1, 1);
+            p.method = SolidifyParams::Automatic;
+            CHECK(effectSolidify(s, allFaces(s), p, nullptr, &err) && isSolid(s) && solidVolume(s) < 0.02);
+            // faces joined to others that were not selected: those stay as they are, never cut off
+            Mesh j;
+            triBox(j, Vec3(0, 0, 0), Vec3(1, 1, 1));
+            std::set<Id> one{*allFaces(j).begin()};
+            p.method = SolidifyParams::Wrap;
+            CHECK(!effectSolidify(j, one, p, nullptr, &err) && j.aliveFaceCount() == 12 && isSolid(j));
+        });
         test("effects: solidify closes small holes, keeps them closed, still drops small sheets", [&] {
             PrimitiveParams sp;
             sp.kind = PrimitiveKind::Sphere;
@@ -5241,6 +5348,83 @@ int main() {
         });
     }
 
+
+    test("binary .forma: a mesh comes back exactly as it was, and damaged bytes are refused", [&] {
+        Mesh m;
+        m.drawPolyline({{0, 0, 0}, {4, 0, 0}, {4, 3, 0.1 + 0.2}, {0, 3, 0.1 + 0.2}}, true);
+        rect(m, 10, 0, 14, 4);
+        rect(m, 11, 1, 12, 2);   // (a hole, and a face in it)
+        const Id curve = m.newCurveId();
+        m.edges[1].soft = m.edges[1].smooth = true, m.edges[2].hidden = true, m.edges[3].curve = curve;
+        m.vertices[2].paint = {{1, 0.25f, 1}, {3, 0.5f, 2.5f}};
+        TexMap t;
+        t.valid = t.shared = true;
+        t.origin = Vec3(1.0 / 3, 2, 3), t.u = Vec3(0.7, 0, 0), t.v = Vec3(0, 1e-9, 0);
+        for (Face& f : m.faces) f.front.material = 2, f.front.tex = t, f.back.axis = Vec3(0, 0, 1);
+        m.faces[0].front.axis = Vec3(0, 0.6, 0.8), m.faces[0].back.axis = -m.faces[0].front.axis;
+        m.faces[0].hidden = true;
+        TexMap& bent = m.faces[0].back.tex;
+        bent = t, bent.projected = true;
+        for (Id v : m.faces[0].outer) bent.cornerPos.push_back(m.pos(v)), bent.cornerFix.emplace_back(0.01 * v, -0.5);
+        bent.cornerLoops = {int(m.faces[0].outer.size())};
+        m.addVertexRaw(Vec3(9, 9, 9));
+        m.vertices.back().alive = false;   // (dead: not kept)
+        const std::string bytes = packMesh(m);
+        Mesh want = m, b;
+        want.compact();
+        std::vector<Id> faces;
+        CHECK(unpackMesh(bytes, b, &faces) && faces.size() == want.faces.size());
+        CHECK(b.vertices.size() == want.vertices.size() && b.edges.size() == want.edges.size() && b.faces.size() == want.faces.size());
+        CHECK(b.nextCurve() == want.nextCurve());
+        auto same = [](const Vec3& p, const Vec3& q) { return p.x == q.x && p.y == q.y && p.z == q.z; };
+        for (size_t i = 0; i < b.vertices.size(); ++i) {
+            CHECK(same(b.vertices[i].p, want.vertices[i].p) && b.vertices[i].paint.size() == want.vertices[i].paint.size());
+            for (size_t k = 0; k < b.vertices[i].paint.size(); ++k)
+                CHECK(b.vertices[i].paint[k].material == want.vertices[i].paint[k].material && b.vertices[i].paint[k].weight == want.vertices[i].paint[k].weight &&
+                      b.vertices[i].paint[k].scale == want.vertices[i].paint[k].scale);
+        }
+        for (size_t i = 0; i < b.edges.size(); ++i) {
+            const Edge &p = b.edges[i], &q = want.edges[i];
+            CHECK(p.v[0] == q.v[0] && p.v[1] == q.v[1] && p.soft == q.soft && p.smooth == q.smooth && p.hidden == q.hidden && p.curve == q.curve);
+        }
+        bool holes = false;
+        for (size_t i = 0; i < b.faces.size(); ++i) {
+            const Face &p = b.faces[i], &q = want.faces[i];
+            holes = holes || !p.holes.empty();
+            CHECK(p.outer == q.outer && p.holes == q.holes && p.hidden == q.hidden && (p.normal - q.normal).length() < 1e-15);
+            for (int s = 0; s < 2; ++s) {
+                const FaceSide &x = s ? p.back : p.front, &y = s ? q.back : q.front;
+                CHECK(x.material == y.material && same(x.axis, y.axis) && x.tex.valid == y.tex.valid && x.tex.shared == y.tex.shared &&
+                      x.tex.projected == y.tex.projected && same(x.tex.origin, y.tex.origin) && same(x.tex.u, y.tex.u) && same(x.tex.v, y.tex.v));
+                CHECK(x.tex.cornerLoops == y.tex.cornerLoops && x.tex.cornerPos.size() == y.tex.cornerPos.size() && x.tex.cornerFix.size() == y.tex.cornerFix.size());
+            }
+        }
+        CHECK(holes);
+        // the file round it
+        const std::string file = writeBodyFile("{\"mesh\":0}", {bytes, bytes});
+        BodyFile bf;
+        CHECK(isBodyFile(file) && readBodyFile(file, bf) && bf.json == "{\"mesh\":0}" && bf.meshes.size() == 2 && bf.meshes[1] == bytes);
+        for (size_t n = 0; n < file.size(); n += 7) readBodyFile(std::string_view(file).substr(0, n), bf);
+        // cut short, or any byte of it another: never a mesh that names what isn't there
+        for (size_t n = 0; n < bytes.size(); n += 11) CHECK(!unpackMesh(std::string_view(bytes).substr(0, n), b));
+        for (size_t i = 0; i < bytes.size(); ++i)
+            for (int bit : {1, 0x80, 0xFF}) {
+                std::string bad = bytes;
+                bad[i] = char(bad[i] ^ bit);
+                std::vector<Id> ff;
+                if (!unpackMesh(bad, b, &ff)) continue;
+                const Id nv = Id(b.vertices.size());
+                bool ok = true;
+                for (const Vertex& v : b.vertices) ok = ok && std::isfinite(v.p.x + v.p.y + v.p.z);
+                for (const Edge& e : b.edges) ok = ok && e.v[0] >= 0 && e.v[1] >= 0 && e.v[0] < nv && e.v[1] < nv;
+                for (const Face& f : b.faces) {
+                    for (Id v : f.outer) ok = ok && v >= 0 && v < nv;
+                    for (const auto& h : f.holes)
+                        for (Id v : h) ok = ok && v >= 0 && v < nv;
+                }
+                CHECK(ok);
+            }
+    });
 
     test("erasing the edge between two faces in one plane joins them, either way round", [&] {
         Mesh m;

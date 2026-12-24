@@ -25,6 +25,7 @@ struct EffectResult {
     std::set<Id> faces;    // the new faces
     bool limited = false;  // the detail was reduced to stay within the polygon limit
     std::set<Id> edges;    // the new loose edges (effects that keep those)
+    std::string note;      // what it did, where there is a choice (Solidify)
 };
 
 // Largest number of triangles an effect subdivides the selection into.
@@ -114,10 +115,17 @@ bool effectThicken(Mesh& m, const std::set<Id>& faces, const ThickenParams& p, E
 // `closeHoles`, holes in the surface up to four grid cells across (the open
 // edges of a model that is almost closed) are first filled with new faces:
 // one flat face if the hole's edges lie in a plane, else smooth triangles.
+//
+// That is the repair, and keeps every face it can. Where it leaves the surface open (Automatic, with closeHoles): holes
+// of any size are filled, and doubled faces and fins on edges with more than two faces go. Where that is not a solid
+// either, or there are too many open edges to begin with (an import in thousands of pieces that don't meet), the
+// faces are replaced by a new skin drawn tight round them (core/Wrap.h: concave, always closed), and if even that can't
+// be made, by their convex hull. Faces joined to others outside the selection are only ever repaired.
 struct SolidifyParams {
     int detail = 128;
     bool mergeParts = true;
     bool closeHoles = true;
+    enum Method { Automatic, Repair, Wrap, Convex } method = Automatic;
 };
 bool effectSolidify(Mesh& m, const std::set<Id>& faces, const SolidifyParams& p, EffectResult* out = nullptr,
                     std::string* error = nullptr);

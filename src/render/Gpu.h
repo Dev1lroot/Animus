@@ -76,13 +76,15 @@ enum class Compare : uint8_t { Never, Less, LessEqual, Equal, Greater, GreaterEq
 struct VertexAttr {
     std::string name;   // the vertex shader's `in`
     int floats = 4;     // 1..4 floats
-    int offset = 0;     // bytes into a vertex
+    int offset = 0;     // bytes into a vertex (or an instance)
+    bool instance = false;   // from the instances' buffer: one a copy drawn (drawInstanced), not one a vertex
 };
 
 struct PipelineDesc {
     std::string vertex, fragment;   // GLSL bodies, without #version
     std::vector<VertexAttr> attrs;
     int stride = 0;                 // bytes a vertex
+    int instanceStride = 0;         // bytes an instance (attributes with `instance`)
     Topology topology = Topology::Triangles;
     Cull cull = Cull::Back;
     bool depthTest = true;
@@ -180,6 +182,10 @@ public:
     virtual void scissor(int x, int y, int w, int h) = 0;   // w < 0: none
     virtual void draw(int first, int count) = 0;
     virtual void drawIndexed(int first, int count, int baseVertex = 0) = 0;
+    // The same few vertices drawn over and over, each copy with its own attributes (VertexAttr::instance) out of the
+    // instances' buffer: copies firstInstance .. firstInstance + copies - 1
+    virtual void instances(Buffer b) = 0;
+    virtual void drawInstanced(int first, int count, int firstInstance, int copies) = 0;
 
     // ---- outside a pass
     // a colour texture's (none: the screen's last frame) pixels, RGBA8, rows from the bottom

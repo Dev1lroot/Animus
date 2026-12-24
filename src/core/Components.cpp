@@ -5,8 +5,11 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <random>
+#include <unordered_map>
 
 namespace animus {
 
@@ -50,6 +53,57 @@ void grow(Vec3& mn, Vec3& mx, bool& any, const Vec3& p) {
         mx[i] = std::max(mx[i], p[i]);
     }
     any = true;
+}
+
+// The box of a mesh's vertices moved by xf (null: of its edges, as Mesh::bounds), added to a box. Kept, for a big mesh,
+// by the mesh's revision (copies of it share both) and xf.
+void growByMesh(Vec3& mn, Vec3& mx, bool& any, const Mesh& m, const Mat4* xf, bool kept) {
+    struct Box {
+        uint64_t revision = 0;
+        bool edges = false, any = false;
+        Mat4 xf;
+        Vec3 mn, mx;
+    };
+    auto measure = [&](Vec3& lo, Vec3& hi, bool& some) {
+        if (!xf) return m.bounds(lo, hi, some);
+        for (const Vertex& v : m.vertices)
+            if (v.alive) grow(lo, hi, some, xf->transformPoint(v.p));
+    };
+    if (!kept || m.vertices.size() < 1024) {
+        if (xf) return measure(mn, mx, any);
+        Vec3 lo, hi;
+        bool some = false;
+        measure(lo, hi, some);
+        if (some) grow(mn, mx, any, lo), grow(mn, mx, any, hi);
+        return;
+    }
+    static std::mutex lock;
+    static std::unordered_map<uint64_t, Box> known;   // by a hash of what the box is of
+    Box b;
+    b.revision = m.shapeRevision();
+    b.edges = !xf;
+    if (xf) b.xf = *xf;
+    uint64_t key = (1469598103934665603ull ^ b.revision) * 1099511628211ull ^ uint64_t(b.edges);
+    for (double x : b.xf.m) {
+        uint64_t bits;
+        std::memcpy(&bits, &x, 8);
+        key = (key ^ bits ^ (bits >> 29)) * 1099511628211ull;
+    }
+    bool have = false;
+    {
+        std::lock_guard<std::mutex> g(lock);
+        auto it = known.find(key);
+        if (it != known.end() && it->second.revision == b.revision && it->second.edges == b.edges &&
+            std::equal(std::begin(b.xf.m), std::end(b.xf.m), std::begin(it->second.xf.m)))
+            b = it->second, have = true;
+    }
+    if (!have) {
+        measure(b.mn, b.mx, b.any);
+        std::lock_guard<std::mutex> g(lock);
+        if (known.size() > 4096) known.clear();
+        known[key] = b;
+    }
+    if (b.any) grow(mn, mx, any, b.mn), grow(mn, mx, any, b.mx);
 }
 
 bool aliveInstance(const ModelState& st, Id i) {
@@ -115,15 +169,14 @@ std::vector<PlacedInstance> placedInstances(const ModelState& st) {
     return out;
 }
 
-void definitionBounds(const ModelState& st, Id def, Vec3& mn, Vec3& mx, bool& any) {
+void definitionBounds(const ModelState& st, Id def, Vec3& mn, Vec3& mx, bool& any, bool kept) {
     const Mat4 toLocal = bakeOf(st, def).inverted();
-    for (const Vertex& v : st.defs[def].mesh.vertices)
-        if (v.alive) grow(mn, mx, any, toLocal.transformPoint(v.p));
+    growByMesh(mn, mx, any, st.defs[def].mesh, &toLocal, kept);
     for (Id c : childrenOf(st, def)) {
         if (st.instances[c].hidden) continue;
         Vec3 a, b;
         bool sub = false;
-        definitionBounds(st, st.instances[c].def, a, b, sub);
+        definitionBounds(st, st.instances[c].def, a, b, sub, kept);
         if (!sub) continue;
         const Mat4 xf = toLocal * st.instances[c].xf;
         for (int k = 0; k < 8; ++k) grow(mn, mx, any, xf.transformPoint(Vec3((k & 1) ? b.x : a.x, (k & 2) ? b.y : a.y, (k & 4) ? b.z : a.z)));
@@ -145,32 +198,33 @@ bool canPlaceInActive(const ModelState& st, Id def) {
     return true;
 }
 
-bool instanceBoxCorners(const ModelState& st, Id inst, Vec3 corners[8]) {
+bool instanceBoxCorners(const ModelState& st, Id inst, Vec3 corners[8], bool kept) {
     if (!aliveInstance(st, inst)) return false;
     const Instance& I = st.instances[inst];
     // Box in the definition's own axes.
     Vec3 mn, mx;
     bool any = false;
-    definitionBounds(st, I.def, mn, mx, any);
+    definitionBounds(st, I.def, mn, mx, any, kept);
     if (!any) return false;
     for (int i = 0; i < 8; ++i)
         corners[i] = I.xf.transformPoint(Vec3((i & 1) ? mx.x : mn.x, (i & 2) ? mx.y : mn.y, (i & 4) ? mx.z : mn.z));
     return true;
 }
 
-bool instanceBounds(const ModelState& st, Id inst, Vec3& mn, Vec3& mx) {
+bool instanceBounds(const ModelState& st, Id inst, Vec3& mn, Vec3& mx, bool kept) {
     Vec3 c[8];
-    if (!instanceBoxCorners(st, inst, c)) return false;
+    if (!instanceBoxCorners(st, inst, c, kept)) return false;
     bool any = false;
     for (const Vec3& p : c) grow(mn, mx, any, p);
     return any;
 }
 
-void modelBounds(const ModelState& st, Vec3& mn, Vec3& mx, bool& any) {
-    st.mesh.bounds(mn, mx, any);
-    for (const PlacedInstance& p : placedInstances(st))
-        for (const Vertex& v : st.defs[p.def].mesh.vertices)
-            if (v.alive) grow(mn, mx, any, p.xf.transformPoint(v.p));
+void modelBounds(const ModelState& st, Vec3& mn, Vec3& mx, bool& any, bool kept) {
+    any = false;
+    mn = Vec3(1e300, 1e300, 1e300);
+    mx = Vec3(-1e300, -1e300, -1e300);
+    growByMesh(mn, mx, any, st.mesh, nullptr, kept);
+    for (const PlacedInstance& p : placedInstances(st)) growByMesh(mn, mx, any, st.defs[p.def].mesh, &p.xf, kept);
 }
 
 int instanceCount(const ModelState& st, Id def) {

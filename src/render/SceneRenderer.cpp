@@ -2,6 +2,7 @@
 #include "render/SceneRenderer.h"
 
 #include "core/Components.h"
+#include "core/Parallel.h"
 #include "core/Solids.h"
 #include "core/SurfaceGen.h"
 #include "core/SurfaceMesh.h"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 
 namespace animus {
 
@@ -621,8 +623,41 @@ std::string pbrFragmentSource(const std::string& user, bool hw) {
 
 // Lines as screen-space quads (no geometry shaders: each corner of a line's quad is a vertex of its own, knowing both
 // ends). aCorner: which end (x: 0 or 1) and side (y: -1 or 1).
+// AN_EDGES: a mesh's edges, an instance each, kept on the GPU: which are drawn (on the outline, their faces turned
+// away, selected) is told here, each frame, by their faces' normals (as SceneRenderer::collectEdges does for small ones).
 const char* kLineVS = R"(
-in vec3 aP0; in vec3 aP1; in vec4 aCol; in vec2 aCorner;
+in vec3 aP0; in vec3 aP1; in vec2 aCorner;
+#ifdef AN_EDGES
+in vec3 aN0; in vec3 aN1;   // the normals of its faces
+in vec2 aKind;              // its faces (0, 1, 2, 3: more) + 4 soft + 8 hidden; which edge it is
+uniform vec4 uEye;          // in the mesh's coordinates: the eye (w 1), or the way towards it (w 0: a parallel view)
+uniform vec4 uColor;
+uniform int uPass;          // SceneRenderer::EdgePass: 0 shown, 1 the outline, 2 hidden ones, 3 selected ones
+uniform bool uOutline;      // the outline is drawn apart
+uniform bool uSoftOutline;  // (soft edges on it with it)
+uniform bool uCulled;       // faces turned away are not drawn, nor edges of such faces alone
+uniform bool uAnySelected;
+uniform sampler2D uSelected;
+bool shown() {
+    int kind = int(aKind.x + 0.5), id = int(aKind.y + 0.5), faces = kind & 3;
+    bool soft = (kind & 4) != 0, hidden = (kind & 8) != 0;
+    bool selected = uAnySelected && texelFetch(uSelected, ivec2(id & 4095, id >> 12), 0).r > 0.5;
+    if (uPass == 3 || selected) return uPass == 3 && selected;
+    vec3 view = uEye.w > 0.5 ? uEye.xyz - (aP0 + aP1) * 0.5 : uEye.xyz;
+    // (a face seen exactly edge-on, as in the standard views, is turned away: not one or the other by a float's rounding)
+    float least = length(view) * 1e-6;
+    bool f0 = dot(aN0, view) > least, f1 = dot(aN1, view) > least;
+    if (uCulled && (faces == 3 || (faces == 1 && !f0) || (faces == 2 && !f0 && !f1))) return false;   // (3: the CPU's)
+    bool outline = uOutline && (faces == 1 || (faces == 2 && f0 != f1));
+    if (soft || hidden) {
+        bool drawn = outline && soft && !hidden && uSoftOutline;
+        return uPass == 1 ? drawn : uPass == 2 && !drawn;
+    }
+    return uPass == (outline ? 1 : 0);
+}
+#else
+in vec4 aCol;
+#endif
 uniform mat4 uMVP;
 uniform vec2 uViewport;
 uniform float uWidth;
@@ -631,9 +666,14 @@ out vec4 gCol;
 // distance keeps an even dash pattern instead of smearing into a solid one.
 noperspective out float gDist;
 void main() {
-    vec4 p0 = uMVP * vec4(aP0, 1.0), p1 = uMVP * vec4(aP1, 1.0);
-    gCol = aCol;
     gDist = 0.0;
+#ifdef AN_EDGES
+    gCol = uColor;
+    if (!shown()) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+#else
+    gCol = aCol;
+#endif
+    vec4 p0 = uMVP * vec4(aP0, 1.0), p1 = uMVP * vec4(aP1, 1.0);
     // Clip against the near plane (z >= -w); a point behind it would project to huge or mirrored screen coordinates.
     float d0 = p0.z + p0.w, d1 = p1.z + p1.w;
     if (d0 < 0.0 && d1 < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
@@ -1135,6 +1175,8 @@ constexpr int kFaceStride = 22;   // floats a face vertex (position, normal, uv 
 constexpr int kMaskStride = kFaceStride + 14;   // and a mask layer's: its place on the mask, its channels, its index run
 static_assert(kMaskTile == 64 && kMaskPageSize == 2112, "the shaders' mask constants");
 constexpr int kRtWidth = 4096;    // texels a row of the ray tracing data
+constexpr int kEdgeStride = 14;   // floats an edge kept on the GPU (its ends, its faces' normals, its kind, its id)
+constexpr int kSelectedWidth = 4096;   // texels a row of the selected edges' (the shader's)
 
 std::vector<gpu::VertexAttr> faceAttrs(bool mask, bool bake) {
     std::vector<gpu::VertexAttr> a = {{"aPos", 3, 0},   {"aNormal", 3, 12}, {"aUvF", 2, 24}, {"aUvB", 2, 32},
@@ -1165,6 +1207,9 @@ void setNormalMatrix(gpu::Device& d, const Mat4& model) {
 }
 void setColor(gpu::Device& d, const char* name, const Color& c) { d.uniform4(name, c.r, c.g, c.b, c.a); }
 void setVec3(gpu::Device& d, const char* name, const Vec3& v) { d.uniform3(name, (float)v.x, (float)v.y, (float)v.z); }
+
+// a line's quad: which end, which side of it
+const float kLineCorners[6][2] = {{0, 1}, {0, -1}, {1, 1}, {1, 1}, {0, -1}, {1, -1}};
 
 const gpu::Sampler kClampLinear{gpu::Filter::Linear, gpu::Wrap::Clamp, 1, false};
 const gpu::Sampler kClampNearest{gpu::Filter::Nearest, gpu::Wrap::Clamp, 1, false};
@@ -1204,6 +1249,10 @@ gpu::Pipeline SceneRenderer::pipeline(Program& p, const State& s, std::string* e
     case Layout::Mask: d.attrs = faceAttrs(true, false), d.stride = kMaskStride * 4; break;
     case Layout::Bake: d.attrs = faceAttrs(false, true), d.stride = kBakeStride * 4; break;
     case Layout::Line: d.attrs = {{"aP0", 3, 0}, {"aP1", 3, 12}, {"aCol", 4, 24}, {"aCorner", 2, 40}}, d.stride = 12 * 4; break;
+    case Layout::Edge:
+        d.attrs = {{"aCorner", 2, 0}, {"aP0", 3, 0, true}, {"aP1", 3, 12, true}, {"aN0", 3, 24, true}, {"aN1", 3, 36, true}, {"aKind", 2, 48, true}};
+        d.stride = 2 * 4, d.instanceStride = kEdgeStride * 4;
+        break;
     case Layout::Flat: d.attrs = {{"aPos", 3, 0}}, d.stride = 3 * 4; break;
     case Layout::Screen: d.attrs = {{"aPos", 2, 0}}, d.stride = 2 * 4; break;
     case Layout::Position: d.attrs = {{"aPos", 3, 0}}, d.stride = kFaceStride * 4; break;
@@ -1248,6 +1297,7 @@ bool SceneRenderer::initialize(std::string* log) {
     face_ = {kFaceVS, faceFragmentSource(hwRays_), Layout::Face, {}};
     faceMask_ = {def("AN_MASK") + kFaceVS, faceFragmentSource(hwRays_), Layout::Mask, {}};
     line_ = {kLineVS, kLineFS, Layout::Line, {}};
+    edge_ = {def("AN_EDGES") + kLineVS, kLineFS, Layout::Edge, {}};
     sky_ = {kScreenVS, std::string(shading::glslEnvironment()) + shadowGlsl(hwRays_) + shading::glslSky() + kSkyMain, Layout::Screen, {}};
     flat_ = {kFlatVS, kFlatFS, Layout::Flat, {}};
     depth_ = {kFlatVS, kDepthFS, Layout::Position, {}};
@@ -1282,6 +1332,7 @@ bool SceneRenderer::initialize(std::string* log) {
     check(faceMask_, faces, "painted layers");
     State over;
     check(line_, over, "lines");
+    check(edge_, over, "edges");
     check(flat_, over, "overlays");
     State screen;
     screen.depthTest = screen.depthWrite = false;
@@ -1303,6 +1354,7 @@ bool SceneRenderer::initialize(std::string* log) {
 
     const float tri[6] = {-1, -1, 3, -1, -1, 3};
     screenTri_ = dev_.createBuffer(tri, sizeof(tri));
+    edgeCorners_ = dev_.createBuffer(kLineCorners, sizeof(kLineCorners));
     gpu::TextureDesc sd;
     sd.width = sd.height = shadowSize_;
     sd.format = Format::Depth32F;
@@ -1332,7 +1384,7 @@ void SceneRenderer::cleanup() {
     freeMesh(top_);
     for (auto& [d, g] : defs_) freeMesh(g);
     defs_.clear();
-    for (Program* p : {&face_, &faceMask_, &line_, &sky_, &flat_, &depth_, &ao_, &aoBlend_, &volume_, &overlay_, &probeSky_,
+    for (Program* p : {&face_, &faceMask_, &line_, &edge_, &sky_, &flat_, &depth_, &ao_, &aoBlend_, &volume_, &overlay_, &probeSky_,
                        &probePack_, &probeFilter_, &giTrace_, &giBlend_})
         freeProgram(*p);
     freeProbes();
@@ -1359,6 +1411,12 @@ void SceneRenderer::cleanup() {
     streams_.clear();
     if (screenTri_) dev_.destroy(screenTri_);
     screenTri_ = {};
+    if (edgeCorners_) dev_.destroy(edgeCorners_);
+    edgeCorners_ = {};
+    if (selectedEdges_) dev_.destroy(selectedEdges_);
+    selectedEdges_ = {}, selectedKey_ = 0, selectedRows_ = 0;
+    if (selFaces_) dev_.destroy(selFaces_);
+    selFaces_ = {}, selFacesKey_ = 0, selFacesCount_ = 0;
     for (gpu::Texture& t : rtTex_)
         if (t) dev_.destroy(t), t = {};
     rtUploadedRev_ = 0;
@@ -1495,7 +1553,17 @@ SceneRenderer::Program* SceneRenderer::displaceDepthProgram(const Material& m) {
     return it->second.get();
 }
 
-void SceneRenderer::drawBatchDepth(const Batch& b, gpu::Buffer vb, const Mat4& vp, const Mat4& xf, gpu::Cull cull) {
+void SceneRenderer::drawBatch(const Batch& b, const Geometry& at) {
+    dev_.vertices(at.vertices);
+    if (at.indices) {
+        dev_.indices(at.indices);
+        dev_.drawIndexed(b.first, b.count);
+    } else {
+        dev_.draw(b.first, b.count);
+    }
+}
+
+void SceneRenderer::drawBatchDepth(const Batch& b, const Geometry& at, const Mat4& vp, const Mat4& xf, gpu::Cull cull) {
     // (a shader that moves the surface casts its shadow moved too, when shaders show)
     const Material* m = frameDoc_ && frameDoc_->style.showShaders() && b.advFront ? frameDoc_->material(b.matFront) : nullptr;
     Program* dp = m ? displaceDepthProgram(*m) : nullptr;
@@ -1518,8 +1586,7 @@ void SceneRenderer::drawBatchDepth(const Batch& b, gpu::Buffer vb, const Mat4& v
     dev_.cull(cull);
     if (xf.det3() < 0) dev_.frontFace(true);
     dev_.depthBias(depthBias_[0], depthBias_[1]);
-    dev_.vertices(vb);
-    dev_.draw(b.first, b.count);
+    drawBatch(b, at);
 }
 
 const HeightImage* SceneRenderer::heightImage(const Document& doc, Id mat) {
@@ -1546,8 +1613,10 @@ const HeightImage* SceneRenderer::heightImage(const Document& doc, Id mat) {
 void SceneRenderer::freeMesh(MeshGpu& g) {
     for (MeshChunk& c : g.chunks) {
         if (c.vbo) dev_.destroy(c.vbo);
+        if (c.ibo) dev_.destroy(c.ibo);
         if (c.maskVbo) dev_.destroy(c.maskVbo);
     }
+    if (g.edges) dev_.destroy(g.edges);
     freeMaskPages(g);
     g = MeshGpu();
 }
@@ -1906,6 +1975,7 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
     if (!changed) {
         for (MeshChunk& c : g.chunks) {
             if (c.vbo) dev_.destroy(c.vbo);
+            if (c.ibo) dev_.destroy(c.ibo);
             if (c.maskVbo) dev_.destroy(c.maskVbo);
         }
         g.chunks.clear();
@@ -2027,42 +2097,46 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
                 for (Id v : h) growBox(ch.fmin, ch.fmax, m.pos(v));
         }
     }
-    for (int ci = 0; ci < (int)g.chunks.size(); ++ci) {
-        if (!dirty[ci]) continue;
-        MeshChunk& ch = g.chunks[ci];
-        if (!ch.fany) {
-            ch.batches.clear();
-            ch.bany = false;
-            continue;
-        }
+    // What is made of a chunk before it goes to the GPU. (Its vertices each once, its triangles by their numbers: a
+    // smooth surface's corners are shared by six triangles, and are shaded and kept once.)
+    struct Built {
+        MeshDraw drawn;
+        std::vector<float> verts, maskVerts;
+        std::vector<uint32_t> index;
+        std::vector<Batch> batches;
+        Vec3 bmin, bmax;
+        bool bany = false;
+    };
+    auto build = [&](int ci, Built& out) {
+        const MeshChunk& ch = g.chunks[ci];
         // the faces that may share a corner with it: those of the chunks whose boxes meet its own
         std::vector<Id> around;
-        for (const MeshChunk& o : g.chunks)
-            if (o.fany && o.fmin.x <= ch.fmax.x && o.fmin.y <= ch.fmax.y && o.fmin.z <= ch.fmax.z && o.fmax.x >= ch.fmin.x &&
-                o.fmax.y >= ch.fmin.y && o.fmax.z >= ch.fmin.z)
-                around.insert(around.end(), o.faces.begin(), o.faces.end());
+        if (g.chunks.size() > 1)
+            for (const MeshChunk& o : g.chunks)
+                if (o.fany && o.fmin.x <= ch.fmax.x && o.fmin.y <= ch.fmax.y && o.fmin.z <= ch.fmax.z && o.fmax.x >= ch.fmin.x &&
+                    o.fmax.y >= ch.fmin.y && o.fmax.z >= ch.fmin.z)
+                    around.insert(around.end(), o.faces.begin(), o.faces.end());
         // (the limits shared out by the chunks: one with more faces may make more)
-        src.limits = SurfaceLimits();
+        MeshDrawSource own = src;
+        own.limits = SurfaceLimits();
         if (g.chunks.size() > 1 && totalFaces > 0) {
             const double share = std::clamp(4.0 * double(ch.faces.size()) / double(totalFaces), 1.0 / 32, 1.0);
-            src.limits.maxReliefTris = size_t(src.limits.maxReliefTris * share);
-            src.limits.maxThings = size_t(src.limits.maxThings * share);
-            src.limits.maxPieceTris = size_t(src.limits.maxPieceTris * share);
-            src.limits.maxCards = size_t(src.limits.maxCards * share);
-        }
-        for (Id f : ch.faces) {   // (made again, as it is now)
-            freeMaskRegions(g, f);
-            if (!m.faces[f].mask) freeMaskSlots(g, f, nullptr);
+            own.limits.maxReliefTris = size_t(own.limits.maxReliefTris * share);
+            own.limits.maxThings = size_t(own.limits.maxThings * share);
+            own.limits.maxPieceTris = size_t(own.limits.maxPieceTris * share);
+            own.limits.maxCards = size_t(own.limits.maxCards * share);
         }
         // (only masks changed: their layers made again, the faces' batches and buffer kept)
-        MeshDraw drawn = masksOnly ? buildMaskDraw(src, ch.faces, g.chunks.size() > 1 ? around : std::vector<Id>())
-                                   : buildMeshDraw(src, ch.faces, g.chunks.size() > 1 ? around : std::vector<Id>());
-        for (auto& [f, t] : drawn.faceTris) g.faceTris[f] = std::move(t);
-
-        std::vector<float> all, maskAll;
-        if (masksOnly) std::erase_if(ch.batches, [](const Batch& b) { return b.mask; });
-        else ch.batches.clear();
-        for (const DrawBatch& db : drawn.batches) {
+        out.drawn = masksOnly ? buildMaskDraw(own, ch.faces, around) : buildMeshDraw(own, ch.faces, around);
+        out.bmin = Vec3(big, big, big), out.bmax = Vec3(-big, -big, -big);
+        size_t corners = 0;
+        for (const DrawBatch& db : out.drawn.batches)
+            if (!db.mask) corners += db.verts.size();
+        out.index.reserve(corners);
+        size_t slots = 16;
+        while (slots < corners * 2) slots *= 2;
+        std::vector<uint32_t> table(corners ? slots : 0, UINT32_MAX);   // (the vertices so far, by a hash of all they are)
+        for (DrawBatch& db : out.drawn.batches) {
             Batch b;
             b.matFront = db.matFront, b.matBack = db.matBack;
             b.texFront = db.texFront, b.texBack = db.texBack;
@@ -2071,46 +2145,92 @@ void SceneRenderer::buildMesh(MeshGpu& g, const Mesh& m, const Document& doc, Id
             b.oneSided = db.oneSided, b.bothSides = db.bothSides, b.cutout = db.cutout;
             b.mask = db.mask, b.maskColour = db.maskColour, b.maskPage = db.maskPage;
             b.phase = db.phase;
-            std::vector<float>& d = db.mask ? maskAll : all;
-            const int stride = db.mask ? kMaskStride : kFaceStride;
-            b.first = (int)(d.size() / stride);
+            b.first = db.mask ? (int)(out.maskVerts.size() / kMaskStride) : (int)out.index.size();
             b.count = (int)db.verts.size();
             for (const DrawVertex& v : db.verts) {
                 const float vals[kFaceStride] = {(float)v.p.x, (float)v.p.y, (float)v.p.z, (float)v.n.x, (float)v.n.y, (float)v.n.z,
                                                  (float)v.uvF.x, (float)v.uvF.y, (float)v.uvB.x, (float)v.uvB.y,
                                                  v.colF.r, v.colF.g, v.colF.b, v.colF.a, v.colB.r, v.colB.g, v.colB.b, v.colB.a,
                                                  v.surf[0], v.surf[1], v.surf[2], v.surf[3]};
-                d.insert(d.end(), vals, vals + kFaceStride);
                 if (db.mask) {
                     const float extra[14] = {v.maskUv[0], v.maskUv[1], v.maskSel[0], v.maskSel[1], v.maskSel[2], v.maskSel[3],
                                              v.maskBelow[0], v.maskBelow[1], v.maskBelow[2], v.maskBelow[3],
                                              v.maskRegion[0], v.maskRegion[1], v.maskRegion[2], v.maskRegion[3]};
-                    d.insert(d.end(), extra, extra + 14);
+                    out.maskVerts.insert(out.maskVerts.end(), vals, vals + kFaceStride);
+                    out.maskVerts.insert(out.maskVerts.end(), extra, extra + 14);
+                    continue;
                 }
+                static_assert(kFaceStride % 2 == 0);
+                uint64_t words[kFaceStride / 2], h = 1469598103934665603ull;
+                std::memcpy(words, vals, sizeof(vals));
+                for (uint64_t w : words) h = (h ^ w) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
+                size_t at = size_t(h) & (slots - 1);
+                while (table[at] != UINT32_MAX && std::memcmp(&out.verts[size_t(table[at]) * kFaceStride], vals, sizeof(vals)) != 0)
+                    at = (at + 1) & (slots - 1);
+                if (table[at] == UINT32_MAX) {
+                    table[at] = uint32_t(out.verts.size() / kFaceStride);
+                    out.verts.insert(out.verts.end(), vals, vals + kFaceStride);
+                    growBox(out.bmin, out.bmax, Vec3(vals[0], vals[1], vals[2])), out.bany = true;
+                }
+                out.index.push_back(table[at]);
             }
-            ch.batches.push_back(b);
+            out.batches.push_back(b);
+            db.verts = {};   // (given back as it goes)
         }
-
-        auto upload = [&](gpu::Buffer& b, const std::vector<float>& data) {
-            if (data.empty()) {
+    };
+    auto send = [&](int ci, Built& in) {
+        MeshChunk& ch = g.chunks[ci];
+        for (auto& [f, t] : in.drawn.faceTris) g.faceTris[f] = std::move(t);
+        auto upload = [&](gpu::Buffer& b, const void* data, size_t bytes, bool index = false) {
+            if (bytes == 0) {
                 if (b) dev_.destroy(b), b = {};
                 return;
             }
-            if (b) dev_.updateBuffer(b, data.data(), data.size() * sizeof(float));
-            else b = dev_.createBuffer(data.data(), data.size() * sizeof(float));
+            if (b) dev_.updateBuffer(b, data, bytes);
+            else b = dev_.createBuffer(data, bytes, index);
         };
+        // (the masks' layers: their own vertices, kMaskStride each)
+        upload(ch.maskVbo, in.maskVerts.data(), in.maskVerts.size() * sizeof(float));
         if (masksOnly) {   // (the faces, and the box of them, as they were)
-            upload(ch.maskVbo, maskAll);
+            std::erase_if(ch.batches, [](const Batch& b) { return b.mask; });
+            ch.batches.insert(ch.batches.end(), in.batches.begin(), in.batches.end());
+            return;
+        }
+        ch.batches = std::move(in.batches);
+        ch.bmin = in.bmin, ch.bmax = in.bmax, ch.bany = in.bany;   // the box of all it draws (for the view)
+        upload(ch.vbo, in.verts.data(), in.verts.size() * sizeof(float));
+        upload(ch.ibo, in.index.data(), in.index.size() * sizeof(uint32_t), true);
+    };
+    // Plain chunks are built on every core, a few at a time; those with masks or a material's surface one by one (their
+    // cells on the pages, the height maps read, are shared).
+    std::vector<int> together;
+    for (int ci = 0; ci < (int)g.chunks.size(); ++ci) {
+        if (!dirty[ci]) continue;
+        MeshChunk& ch = g.chunks[ci];
+        if (!ch.fany) {
+            ch.batches.clear();
+            ch.bany = false;
             continue;
         }
-        // the box of all it draws (for the view)
-        ch.bmin = Vec3(big, big, big);
-        ch.bmax = Vec3(-big, -big, -big);
-        ch.bany = false;
-        for (size_t i = 0; i + kFaceStride <= all.size(); i += kFaceStride)
-            growBox(ch.bmin, ch.bmax, Vec3(all[i], all[i + 1], all[i + 2])), ch.bany = true;
-        upload(ch.vbo, all);
-        upload(ch.maskVbo, maskAll);   // (the masks' layers: their own vertices, kMaskStride each)
+        bool plain = !makesSurface;
+        for (Id f : ch.faces) {   // (made again, as it is now)
+            freeMaskRegions(g, f);
+            if (!m.faces[f].mask) freeMaskSlots(g, f, nullptr);
+            else plain = false;
+        }
+        if (plain) {
+            together.push_back(ci);
+            continue;
+        }
+        Built b;
+        build(ci, b);
+        send(ci, b);
+    }
+    constexpr size_t kTogether = 64;
+    for (size_t from = 0; from < together.size(); from += kTogether) {
+        std::vector<Built> made(std::min(kTogether, together.size() - from));
+        parallelFor(made.size(), [&](size_t i) { build(together[from + i], made[i]); });
+        for (size_t i = 0; i < made.size(); ++i) send(together[from + i], made[i]);
     }
     sendMaskIndex(g);
 }
@@ -2131,11 +2251,10 @@ void SceneRenderer::drawLines(const std::vector<float>& data, const Camera& cam,
     // each line (two of pushLine's points) a quad of six corners, each knowing both ends
     std::vector<float> q;
     q.reserve(data.size() / 14 * 6 * 12);
-    static const float corners[6][2] = {{0, 1}, {0, -1}, {1, 1}, {1, 1}, {0, -1}, {1, -1}};
     for (size_t i = 0; i + 14 <= data.size(); i += 14) {
         const float* a = &data[i];
         const float* b = &data[i + 7];
-        for (const auto& k : corners) {
+        for (const auto& k : kLineCorners) {
             const float* c = k[0] > 0.5f ? b : a;   // (each end its own colour)
             const float v[12] = {a[0], a[1], a[2], b[0], b[1], b[2], c[3], c[4], c[5], c[6], k[0], k[1]};
             q.insert(q.end(), v, v + 12);
@@ -2159,7 +2278,10 @@ void SceneRenderer::drawLines(const std::vector<float>& data, const Camera& cam,
 }
 
 void SceneRenderer::drawOverlayFaces(const std::vector<float>& tris, const Camera& cam, const Color& c, bool stipple, const Over& o) {
-    if (tris.empty()) return;
+    if (!tris.empty()) drawOverlayFaces(stream(tris), (int)(tris.size() / 3), cam, c, stipple, o);
+}
+
+void SceneRenderer::drawOverlayFaces(gpu::Buffer tris, int corners, const Camera& cam, const Color& c, bool stipple, const Over& o) {
     State s;
     s.color = targetColor_, s.depth = targetDepth_, s.samples = targetSamples_;
     s.depthTest = o.depthTest, s.depthWrite = o.depthWrite, s.compare = o.compare;
@@ -2173,8 +2295,8 @@ void SceneRenderer::drawOverlayFaces(const std::vector<float>& tris, const Camer
     setMat(dev_, "uMVP", cam.viewProjection());
     setColor(dev_, "uColor", c);
     dev_.uniformInt("uStipple", stipple);
-    dev_.vertices(stream(tris));
-    dev_.draw(0, (int)(tris.size() / 3));
+    dev_.vertices(tris);
+    dev_.draw(0, corners);
 }
 
 void SceneRenderer::fullScreen() {
@@ -2251,6 +2373,7 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
     if (detailReach_)
         for (size_t i = 0; i < g.chunks.size(); ++i)
             chunkNear[i] = g.chunks[i].bany ? float(boxDistance(g.chunks[i].bmin, g.chunks[i].bmax, model, cam.eye)) : 0.0f;
+    std::optional<std::tuple<bool, bool, Cull, bool, bool, uint32_t, uint32_t, uint32_t, uint32_t, bool, float>> last;
     // each phase over every chunk in view before the next (transparent things last of all)
     for (int phase = 0; phase < kPhases; ++phase) {
         for (size_t ci = 0; ci < g.chunks.size(); ++ci) {
@@ -2267,8 +2390,8 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                 // Paint layers only show in the shaded styles, the surfaces' layers only with textures.
                 if (b.paint && (mode == 2 || mode == 3)) continue;
                 if (b.shell && !images) continue;
-                const gpu::Buffer vb = b.mask ? chunk.maskVbo : chunk.vbo;
-                if (!vb) continue;
+                const Geometry vb = b.mask ? Geometry{chunk.maskVbo, {}} : Geometry{chunk.vbo, chunk.ibo};
+                if (!vb.vertices) continue;
                 // a mask's layer: its page (the materials' channels, or the colour) and the index of its tiles
                 curMaskTex_ = curMaskIndex_ = {};
                 curMaskOne_ = false;
@@ -2283,7 +2406,15 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                 const Material* advB = shaders && b.advBack ? doc.material(b.matBack) : nullptr;
                 const Layout layout = b.mask ? Layout::Mask : Layout::Face;
                 auto drawPlain = [&](bool texF, bool texB, Cull c) {
+                    // (a big mesh's chunks are mostly drawn alike: what the last one set still stands)
+                    const gpu::Texture samF = b.texFront ? textureFor(b.matFront) : gpu::Texture{};
+                    const gpu::Texture samB = b.texBack ? textureFor(b.matBack) : gpu::Texture{};
+                    const auto how = std::make_tuple(b.mask, transparent, c, texF, texB, samF.id, samB.id, curMaskTex_.id, curMaskIndex_.id,
+                                                     curMaskOne_, farCut_);
+                    if (last && *last == how) return drawBatch(b, vb);
+                    last.reset();
                     if (!bindFace(b.mask, transparent)) return;
+                    last = how;
                     dev_.cull(c);
                     dev_.uniformInt("uMask", (bool)curMaskTex_);
                     dev_.uniformInt("uMaskOne", curMaskOne_);
@@ -2292,10 +2423,9 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                     dev_.uniform1("uAlpha", alpha);
                     dev_.uniformInt("uTexF", texF);
                     dev_.uniformInt("uTexB", texB);
-                    dev_.texture("uSamF", b.texFront ? textureFor(b.matFront) : gpu::Texture{}, kMaterialSampler);
-                    dev_.texture("uSamB", b.texBack ? textureFor(b.matBack) : gpu::Texture{}, kMaterialSampler);
-                    dev_.vertices(vb);
-                    dev_.draw(b.first, b.count);
+                    dev_.texture("uSamF", samF, kMaterialSampler);
+                    dev_.texture("uSamB", samB, kMaterialSampler);
+                    drawBatch(b, vb);
                 };
                 if (advF || advB) {
                     // Each side on its own: the physically based shading works one material at a time.
@@ -2309,6 +2439,7 @@ void SceneRenderer::drawMeshFaces(const MeshGpu& g, const Document& doc, const C
                             s.blend = transparent ? Blend::Alpha : Blend::None;
                             s.depthWrite = !transparent;
                             s.cull = c;
+                            last.reset();
                             drawSurfaceSide(b, vb, *adv, front ? b.matFront : b.matBack, cam, model, fade, alpha, layout, s);
                             continue;
                         }
@@ -2349,7 +2480,7 @@ void SceneRenderer::setShaderProps(const Material& mat, Id matId, bool bindMaps)
     }
 }
 
-void SceneRenderer::drawSurfaceSide(const Batch& b, gpu::Buffer vb, const Material& mat, Id matId, const Camera& cam, const Mat4& model,
+void SceneRenderer::drawSurfaceSide(const Batch& b, const Geometry& at, const Material& mat, Id matId, const Camera& cam, const Mat4& model,
                                     float fade, float alpha, Layout layout, const State& st) {
     Program* prog = surfaceProgram(mat, layout);
     gpu::Pipeline p = prog ? pipeline(*prog, st) : gpu::Pipeline{};
@@ -2403,8 +2534,7 @@ void SceneRenderer::drawSurfaceSide(const Batch& b, gpu::Buffer vb, const Materi
     dev_.uniform("uHas", has, 1, MapSlotCount);
     dev_.uniform("uStrength", strength, 1, MapSlotCount);
     setShaderProps(mat, matId, true);
-    dev_.vertices(vb);
-    dev_.draw(b.first, b.count);
+    drawBatch(b, at);
 }
 
 void SceneRenderer::updateLights(const ModelState& ms) {
@@ -3310,7 +3440,7 @@ void SceneRenderer::drawShadowCasters(gpu::Texture depth, int size, const Mat4& 
             if (!c.vbo) continue;
             if (g->chunks.size() > 1 && c.bany && outside(c.bmin, c.bmax, xf)) continue;
             for (const Batch& b : c.batches)
-                if (!b.transparent && !b.paint && !b.shell && !b.cutout && !b.mask) drawBatchDepth(b, c.vbo, vp, xf, Cull::None);
+                if (!b.transparent && !b.paint && !b.shell && !b.cutout && !b.mask) drawBatchDepth(b, {c.vbo, c.ibo}, vp, xf, Cull::None);
         }
     }
     if (cards) {   // (after the rest: one pipeline for them all)
@@ -3332,8 +3462,7 @@ void SceneRenderer::drawShadowCasters(gpu::Texture depth, int size, const Mat4& 
                     dev_.cull(Cull::None);
                     dev_.frontFace(xf.det3() < 0);
                     dev_.depthBias(depthBias_[0], depthBias_[1]);
-                    dev_.vertices(c.vbo);
-                    dev_.draw(b.first, b.count);
+                    drawBatch(b, {c.vbo, c.ibo});
                 }
             }
         }
@@ -3479,7 +3608,7 @@ bool SceneRenderer::renderSceneDepth(const Casters& meshes, const Camera& cam) {
             if (!c.vbo) continue;
             for (const Batch& b : c.batches)
                 if (!b.transparent && !b.paint && !b.shell && !b.cutout && !b.mask)
-                    drawBatchDepth(b, c.vbo, cam.viewProjection(), xf, culling_ ? Cull::Back : Cull::None);
+                    drawBatchDepth(b, {c.vbo, c.ibo}, cam.viewProjection(), xf, culling_ ? Cull::Back : Cull::None);
         }
     dev_.endPass();
     return true;
@@ -3550,7 +3679,7 @@ void SceneRenderer::drawLightRays(const Camera& cam, const RenderStyle& st) {
 }
 
 void SceneRenderer::collectEdges(const Mesh& m, const Mat4& model, const Document& doc, const Camera& cam, const Preview& preview,
-                                 bool active, bool faded, EdgeLists& out, bool solid) {
+                                 bool active, bool faded, EdgeLists& out, bool solid, const std::vector<Id>* only) {
     const RenderStyle& st = doc.style;
     const bool identity = model.isIdentity();
     const bool persp = cam.perspective;
@@ -3564,11 +3693,10 @@ void SceneRenderer::collectEdges(const Mesh& m, const Mat4& model, const Documen
     // Nothing of this mesh would be drawn: no edges, no hidden ones, no selection.
     const bool anySelected = active && (!doc.selection.edges.empty() || !preview.highlightEdges.empty());
     if (!drawEdges && !st.showHidden && !anySelected) return;
-    Color edgeColor = st.edgeColor;
-    if (solid) edgeColor = Color::rgb8(0, 150, 60);   // (a solid component, View > Edge Style > Highlight Solids)
-    // Faded geometry keeps its edges, just dimmer than the open component's.
-    if (faded) edgeColor = Color(edgeColor.r * 0.5f + 0.42f, edgeColor.g * 0.5f + 0.42f, edgeColor.b * 0.5f + 0.42f, 0.9f);
-    for (Id e = 0; e < (Id)m.edges.size(); ++e) {
+    const Color edgeColor = SceneRenderer::edgeColor(st, solid, faded);
+    const size_t count = only ? only->size() : m.edges.size();
+    for (size_t i = 0; i < count; ++i) {
+        const Id e = only ? (*only)[i] : (Id)i;
         const Edge& E = m.edges[e];
         if (!E.alive) continue;
         const Vec3 a = identity ? m.pos(E.v[0]) : model.transformPoint(m.pos(E.v[0]));
@@ -3609,6 +3737,185 @@ void SceneRenderer::collectEdges(const Mesh& m, const Mat4& model, const Documen
         if (!drawEdges) continue;
         if (st.profiles && isProfile) pushLine(profile, a, b, edgeColor);
         else pushLine(normal, a, b, edgeColor);
+    }
+}
+
+Color SceneRenderer::edgeColor(const RenderStyle& st, bool solid, bool faded) {
+    Color c = st.edgeColor;
+    if (solid) c = Color::rgb8(0, 150, 60);   // (a solid component, View > Edge Style > Highlight Solids)
+    // Faded geometry keeps its edges, just dimmer than the open component's.
+    if (faded) c = Color(c.r * 0.5f + 0.42f, c.g * 0.5f + 0.42f, c.b * 0.5f + 0.42f, 0.9f);
+    return c;
+}
+
+// A mesh's edges put on the GPU, once for each change of its shape (what is seen of them each frame, the shader tells).
+void SceneRenderer::sendEdges(MeshGpu& g, const Mesh& m) {
+    if (g.edgeRevision == g.geomRevision) return;
+    g.edgeRevision = g.geomRevision;
+    g.edgeGroups.clear();
+    g.oddEdges.clear();
+    const size_t n = m.edges.size();
+    if (n == 0) return;
+    m.edgeFaces(0);   // (the adjacency made now: it is only read below, by several threads)
+    constexpr size_t kBlock = 16384;
+    const size_t blocks = (n + kBlock - 1) / kBlock;
+    const size_t groups = g.chunks.size() + 1;   // (the last: edges of no face)
+    constexpr uint32_t kDead = UINT32_MAX;
+    std::vector<uint32_t> bin(n, kDead);   // class * groups + group
+    std::vector<uint8_t> kind(n, 0);
+    auto facesOf = [&](Id e, Id f[2]) {
+        int nf = 0;
+        for (Id q : m.edgeFaces(e)) {
+            if (!m.faces[q].alive || m.faces[q].hidden) continue;
+            if (nf < 2) f[nf] = q;
+            ++nf;
+        }
+        return nf;
+    };
+    parallelFor(blocks, [&](size_t b) {
+        for (size_t e = b * kBlock; e < std::min(n, (b + 1) * kBlock); ++e) {
+            const Edge& E = m.edges[e];
+            if (!E.alive) continue;
+            Id f[2] = {kNone, kNone};
+            const int nf = facesOf((Id)e, f);
+            // (two faces lying exactly the same way are never one towards the eye and one away)
+            const Vec3 a = nf == 2 ? m.faces[f[0]].normal : Vec3(), z = nf == 2 ? m.faces[f[1]].normal : Vec3();
+            const bool outline = nf == 1 || (nf == 2 && !(a.x == z.x && a.y == z.y && a.z == z.z));
+            const int cls = E.hidden || (E.soft && !outline) ? EdgeUnseen : E.soft ? EdgeSoft : outline ? EdgeSharp : EdgeFlat;
+            const int chunk = f[0] != kNone && f[0] < (Id)g.faceChunk.size() ? g.faceChunk[f[0]] : -1;
+            bin[e] = uint32_t(size_t(cls) * groups + (chunk >= 0 ? size_t(chunk) : groups - 1));
+            kind[e] = uint8_t(std::min(nf, 3) | (E.soft ? 4 : 0) | (E.hidden ? 8 : 0));
+        }
+    });
+    std::vector<uint32_t> start(4 * groups + 1, 0);
+    for (size_t e = 0; e < n; ++e) {
+        if (bin[e] == kDead) continue;
+        ++start[bin[e] + 1];
+        if ((kind[e] & 3) == 3) g.oddEdges.push_back((Id)e);
+    }
+    for (size_t k = 0; k < 4 * groups; ++k) start[k + 1] += start[k];
+    std::vector<uint32_t> at(n);
+    {
+        std::vector<uint32_t> next(start.begin(), start.end() - 1);
+        for (size_t e = 0; e < n; ++e)
+            if (bin[e] != kDead) at[e] = next[bin[e]]++;
+    }
+    std::vector<float> data(size_t(start.back()) * kEdgeStride);
+    if (data.empty()) return;
+    parallelFor(blocks, [&](size_t b) {
+        for (size_t e = b * kBlock; e < std::min(n, (b + 1) * kBlock); ++e) {
+            if (bin[e] == kDead) continue;
+            Id f[2] = {kNone, kNone};
+            facesOf((Id)e, f);
+            const Vec3 v[4] = {m.pos(m.edges[e].v[0]), m.pos(m.edges[e].v[1]), f[0] != kNone ? m.faces[f[0]].normal : Vec3(),
+                               f[1] != kNone ? m.faces[f[1]].normal : Vec3()};
+            float* d = &data[size_t(at[e]) * kEdgeStride];
+            for (const Vec3& p : v) *d++ = (float)p.x, *d++ = (float)p.y, *d++ = (float)p.z;
+            *d++ = kind[e], *d++ = (float)e;   // (whole up to 16 million)
+        }
+    });
+    g.edgeGroups.resize(groups);
+    parallelFor(groups, [&](size_t k) {
+        MeshGpu::EdgeGroup& q = g.edgeGroups[k];
+        q.mn = Vec3(1e300, 1e300, 1e300), q.mx = Vec3(-1e300, -1e300, -1e300);
+        for (size_t c = 0; c < 4; ++c) {
+            const uint32_t lo = start[c * groups + k], hi = start[c * groups + k + 1];
+            q.first[c] = (int)lo, q.count[c] = int(hi - lo);
+            for (uint32_t i = lo; i < hi; ++i)
+                for (int j = 0; j < 6; ++j) {
+                    const double x = data[size_t(i) * kEdgeStride + size_t(j)];
+                    q.mn[j % 3] = std::min(q.mn[j % 3], x), q.mx[j % 3] = std::max(q.mx[j % 3], x);
+                }
+        }
+    });
+    if (g.edges) dev_.updateBuffer(g.edges, data.data(), data.size() * sizeof(float));
+    else g.edges = dev_.createBuffer(data.data(), data.size() * sizeof(float));
+}
+
+void SceneRenderer::sendSelectedEdges(const Mesh& m, const std::set<Id>& selected, const std::set<Id>& lit) {
+    uint64_t key = 1469598103934665603ull ^ m.edges.size();
+    for (const std::set<Id>* s : {&selected, &lit})
+        for (Id e : *s) key = (key ^ uint64_t(uint32_t(e))) * 1099511628211ull;
+    key |= 1;
+    if (key == selectedKey_) return;
+    selectedKey_ = key;
+    const int rows = std::max(1, int((m.edges.size() + kSelectedWidth - 1) / kSelectedWidth));
+    std::vector<uint8_t> on(size_t(rows) * kSelectedWidth, 0);
+    for (const std::set<Id>* s : {&selected, &lit})
+        for (Id e : *s)
+            if (e >= 0 && size_t(e) < on.size()) on[size_t(e)] = 255;
+    if (selectedEdges_ && selectedRows_ != rows) dev_.destroy(selectedEdges_), selectedEdges_ = {};
+    if (selectedEdges_) {
+        dev_.updateTexture(selectedEdges_, on.data());
+    } else {
+        gpu::TextureDesc d;
+        d.width = kSelectedWidth, d.height = rows;
+        d.format = Format::R8;
+        selectedEdges_ = dev_.createTexture(d, on.data());
+        selectedRows_ = rows;
+    }
+}
+
+void SceneRenderer::drawEdges(const EdgeLists& el, EdgePass pass, bool faded, const RenderStyle& st, const Camera& cam, float width,
+                              Dash dash, double dpr, const Over& o) {
+    const bool outline = st.profiles && st.faceStyle != RenderStyle::Wireframe;
+    if (el.kept.empty() || (pass == EdgePass::Profile && !outline)) return;
+    // what may be drawn in the pass, by class (each with the next: one run when all of them are in view)
+    int from = EdgeFlat, to = EdgeUnseen;
+    if (pass == EdgePass::Normal) to = EdgeSharp;
+    else if (pass == EdgePass::Profile) from = EdgeSharp, to = EdgeSoft;
+    else if (pass == EdgePass::Hidden) from = EdgeSoft;
+    State s;
+    s.color = targetColor_, s.depth = targetDepth_, s.samples = targetSamples_;
+    s.depthTest = o.depthTest, s.depthWrite = o.depthWrite, s.compare = o.compare;
+    s.blend = o.blend ? Blend::Alpha : Blend::None;
+    gpu::Pipeline p;
+    // (a line is some pixels wide: one just out of the view reaches into it)
+    Mat4 wider;
+    wider.at(0, 0) = 1.0 / (1.0 + 16.0 * dpr / vpW_), wider.at(1, 1) = 1.0 / (1.0 + 16.0 * dpr / vpH_);
+    for (const EdgeDraw& d : el.kept) {
+        if (d.faded != faded || (pass == EdgePass::Selected && !d.active) || !d.g->edges) continue;
+        const Mat4 mvp = cam.viewProjection() * d.model;
+        const Mat4 seen = wider * mvp;
+        std::vector<std::pair<int, int>> runs;
+        std::vector<char> in(d.g->edgeGroups.size());
+        for (size_t k = 0; k < in.size(); ++k) {
+            const MeshGpu::EdgeGroup& q = d.g->edgeGroups[k];
+            in[k] = q.mn.x <= q.mx.x && !outsideBox(q.mn, q.mx, seen);
+        }
+        for (int c = from; c <= to; ++c)
+            for (size_t k = 0; k < in.size(); ++k) {
+                const MeshGpu::EdgeGroup& q = d.g->edgeGroups[k];
+                if (q.count[c] == 0 || !in[k]) continue;
+                if (!runs.empty() && runs.back().first + runs.back().second == q.first[c]) runs.back().second += q.count[c];
+                else runs.push_back({q.first[c], q.count[c]});
+            }
+        if (runs.empty()) continue;
+        if (!p) {
+            p = pipeline(edge_, s);
+            if (!p) return;
+            use(p);
+            const float vp[2] = {(float)vpW_, (float)vpH_};
+            dev_.uniform("uViewport", vp, 2);
+            dev_.uniform1("uWidth", (float)(width * dpr));
+            dev_.uniformInt("uDash", (int)dash);
+            dev_.uniform1("uDpr", (float)dpr);
+            dev_.uniformInt("uPass", (int)pass);
+            dev_.uniformInt("uOutline", outline);
+            dev_.uniformInt("uSoftOutline", st.edges || st.faceStyle == RenderStyle::Wireframe);
+            dev_.uniformInt("uCulled", culling_);
+            dev_.vertices(edgeCorners_);
+        }
+        setMat(dev_, "uMVP", mvp);
+        const Mat4 inv = d.model.inverted();
+        const Vec3 eye = cam.perspective ? inv.transformPoint(cam.eye) : inv.transformDir(-cam.forward()).normalized();
+        dev_.uniform4("uEye", (float)eye.x, (float)eye.y, (float)eye.z, cam.perspective ? 1.0f : 0.0f);
+        setColor(dev_, "uColor", pass == EdgePass::Selected ? Color::rgb8(0, 0, 255) : pass == EdgePass::Hidden ? Color::rgb8(110, 110, 110) : d.color);
+        const bool sel = d.active && selectedEdges_ && selectedKey_ != 0;
+        dev_.uniformInt("uAnySelected", sel);
+        dev_.texture("uSelected", sel ? selectedEdges_ : gpu::Texture{}, kClampNearest);
+        dev_.instances(d.g->edges);
+        for (const auto& [first, count] : runs) dev_.drawInstanced(0, 6, first, count);
     }
 }
 
@@ -3682,6 +3989,21 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
     const MeshGpu& activeGpu = meshGpu(doc, editDef);
     const MeshGpu* topGpu = editing ? &meshGpu(doc, kNone) : nullptr;   // (built before any pass)
     const Mesh& active = ms.activeMesh();
+    // the edges of big meshes, on the GPU before any pass too, and which are selected
+    const bool showsEdges = st.edges || st.faceStyle == RenderStyle::Wireframe;
+    const bool anySelected = !doc.selection.edges.empty() || !preview.highlightEdges.empty();
+    if (showsEdges || st.showHidden || anySelected) {
+        auto send = [&](Id def, const Mesh& m) {
+            if (m.edges.size() >= kEdgesKept) sendEdges(def == kNone ? top_ : defs_[def], m);
+        };
+        send(editDef, active);
+        if (editing) send(kNone, ms.mesh);
+        if (showsEdges || st.showHidden)
+            for (const Placed& p : placed)
+                if (p.seen) send(p.def, ms.defs[p.def].mesh);
+    }
+    if (anySelected && active.edges.size() >= kEdgesKept) sendSelectedEdges(active, doc.selection.edges, preview.highlightEdges);
+    else selectedKey_ = 0;
 
     updateSun(st);
     updateLights(ms);
@@ -3705,7 +4027,7 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
             boundsKey_ = key;
             Vec3 amn, amx;
             bool any = false, anyActive = false;
-            modelBounds(ms, boundsMin_, boundsMax_, any);
+            modelBounds(ms, boundsMin_, boundsMax_, any, true);
             active.bounds(amn, amx, anyActive);
             if (anyActive) {
                 if (!any) boundsMin_ = amn, boundsMax_ = amx;
@@ -3813,34 +4135,55 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
 
     // Selection / highlight stipple over faces.
     {
-        std::vector<float> sel;
-        auto addFace = [&](Id f) {
-            if (f >= 0 && f < (Id)activeGpu.faceTris.size()) sel.insert(sel.end(), activeGpu.faceTris[f].begin(), activeGpu.faceTris[f].end());
-        };
+        // (their triangles kept on the GPU till the selection or the mesh changes)
+        uint64_t key = (1469598103934665603ull ^ activeGpu.revision) * 1099511628211ull ^ uint64_t(preview.hideFaceSelection);
+        auto mix = [&](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
         if (!preview.hideFaceSelection)
-            for (Id f : doc.selection.faces) addFace(f);
-        for (Id f : preview.highlightFaces)
-            if (!doc.selection.faces.count(f)) addFace(f);
+            for (Id f : doc.selection.faces) mix(uint32_t(f));
+        mix(UINT64_MAX);
+        for (Id f : preview.highlightFaces) mix(uint32_t(f));
+        if (key != selFacesKey_) {
+            selFacesKey_ = key;
+            std::vector<float> sel;
+            auto addFace = [&](Id f) {
+                if (f >= 0 && f < (Id)activeGpu.faceTris.size()) sel.insert(sel.end(), activeGpu.faceTris[f].begin(), activeGpu.faceTris[f].end());
+            };
+            if (!preview.hideFaceSelection)
+                for (Id f : doc.selection.faces) addFace(f);
+            for (Id f : preview.highlightFaces)
+                if (!doc.selection.faces.count(f)) addFace(f);
+            selFacesCount_ = int(sel.size() / 3);
+            if (!sel.empty()) {
+                if (selFaces_) dev_.updateBuffer(selFaces_, sel.data(), sel.size() * sizeof(float));
+                else selFaces_ = dev_.createBuffer(sel.data(), sel.size() * sizeof(float));
+            }
+        }
         Over o;
         o.bias = -1;
         o.cullBack = culling_ || st.xray;   // (X-ray: a face's back is not drawn, nor its stipple)
-        drawOverlayFaces(sel, cam, Color::rgb8(0, 0, 220), true, o);
+        if (selFacesCount_ > 0) drawOverlayFaces(selFaces_, selFacesCount_, cam, Color::rgb8(0, 0, 220), true, o);
     }
 
     // Edges.
     EdgeLists el;
     // Solid components stand out from open ones (only components: loose geometry is not one thing).
     auto solidDef = [&](Id def) { return st.highlightSolids && def != kNone && isSolidCached(ms.defs[def].mesh); };
-    collectEdges(active, Mat4(), doc, cam, preview, true, false, el, solidDef(editDef));
-    if (editing) collectEdges(ms.mesh, Mat4(), doc, cam, preview, false, true, el);
+    auto kept = [&](const Mesh& m) { return m.edges.size() >= kEdgesKept; };
+    auto addEdges = [&](const Mesh& m, const MeshGpu& g, const Mat4& xf, bool isActive, bool faded, bool solid) {
+        if (!kept(m)) return collectEdges(m, xf, doc, cam, preview, isActive, faded, el, solid);
+        el.kept.push_back({&g, xf, edgeColor(st, solid, faded), isActive, faded});
+        if (culling_ && !g.oddEdges.empty()) collectEdges(m, xf, doc, cam, preview, isActive, faded, el, solid, &g.oddEdges);
+    };
+    addEdges(active, activeGpu, Mat4(), true, false, solidDef(editDef));
+    if (editing) addEdges(ms.mesh, *topGpu, Mat4(), false, true, false);
     for (const Placed& p : placed)
-        if (p.seen) collectEdges(ms.defs[p.def].mesh, p.xf, doc, cam, preview, false, !p.active, el, solidDef(p.def));
+        if (p.seen) addEdges(ms.defs[p.def].mesh, meshGpu(doc, p.def), p.xf, false, !p.active, solidDef(p.def));
 
     // Component boxes: selected / hovered instances, and the open one.
     std::vector<float> boxes, openBox;
     auto addBox = [&](Id inst, std::vector<float>& out, const Color& c) {
         Vec3 k[8];
-        if (!instanceBoxCorners(ms, inst, k)) return;
+        if (!instanceBoxCorners(ms, inst, k, true)) return;
         static const int E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
         for (const auto& ed : E) pushLine(out, k[ed[0]], k[ed[1]], c);
     };
@@ -3851,9 +4194,14 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
 
     Over edges;
     edges.depthTest = !st.xray;
-    drawLines(el.normal, cam, 1.0f, Dash::None, dpr, edges);
-    drawLines(el.profile, cam, st.profileWidth, Dash::None, dpr, edges);
+    if (showsEdges) {
+        drawLines(el.normal, cam, 1.0f, Dash::None, dpr, edges);
+        drawEdges(el, EdgePass::Normal, false, st, cam, 1.0f, Dash::None, dpr, edges);
+        drawLines(el.profile, cam, st.profileWidth, Dash::None, dpr, edges);
+        drawEdges(el, EdgePass::Profile, false, st, cam, st.profileWidth, Dash::None, dpr, edges);
+    }
     drawLines(el.hidden, cam, 1.0f, Dash::Dashed, dpr, edges);
+    if (st.showHidden) drawEdges(el, EdgePass::Hidden, false, st, cam, 1.0f, Dash::Dashed, dpr, edges);
     if (st.backEdges && !st.xray && st.faceStyle != RenderStyle::Wireframe) {
         Over back;
         back.compare = Compare::Greater;
@@ -3861,6 +4209,10 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
         std::vector<float> b = el.normal;
         b.insert(b.end(), el.profile.begin(), el.profile.end());
         drawLines(b, cam, 1.0f, Dash::Dashed, dpr, back);
+        if (showsEdges) {
+            drawEdges(el, EdgePass::Normal, false, st, cam, 1.0f, Dash::Dashed, dpr, back);
+            drawEdges(el, EdgePass::Profile, false, st, cam, 1.0f, Dash::Dashed, dpr, back);
+        }
     }
     const Over plain;
     if (editing) {
@@ -3872,12 +4224,16 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
         fadedLines.blend = true;
         fadedLines.depthWrite = false;
         drawLines(el.faded, cam, 1.0f, Dash::None, dpr, fadedLines);
-        drawLines(el.fadedProfile, cam, std::max(1.0f, st.profileWidth * 0.7f), Dash::None, dpr, fadedLines);
+        if (showsEdges) drawEdges(el, EdgePass::Normal, true, st, cam, 1.0f, Dash::None, dpr, fadedLines);
+        const float fadedWidth = std::max(1.0f, st.profileWidth * 0.7f);
+        drawLines(el.fadedProfile, cam, fadedWidth, Dash::None, dpr, fadedLines);
+        if (showsEdges) drawEdges(el, EdgePass::Profile, true, st, cam, fadedWidth, Dash::None, dpr, fadedLines);
         Over noDepth;
         noDepth.depthTest = false;
         drawLines(openBox, cam, 1.0f, Dash::Dashed, dpr, noDepth);
     }
     drawLines(el.selected, cam, 1.8f, Dash::None, dpr, plain);
+    if (selectedKey_ != 0) drawEdges(el, EdgePass::Selected, false, st, cam, 1.8f, Dash::None, dpr, plain);
     drawLines(boxes, cam, 1.5f, Dash::None, dpr, plain);
 
     if (st.showGuides && !doc.state.guides.empty()) {   // guides
@@ -3940,23 +4296,39 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
     dev_.endPass();
 }
 
-void SceneRenderer::drawOverlay(const void* rgba, int width, int height, const Target& target) {
-    if (!initialized_ || !rgba || width <= 0 || height <= 0) return;
+std::pair<int, int> SceneRenderer::drawOverlay(const void* rgba, int width, int height, const Target& target) {
+    if (!initialized_ || !rgba || width <= 0 || height <= 0) return {0, 0};
+    // the rows with anything on them: mostly a marker and a label are painted on a whole screen of nothing
+    const uint8_t* px = static_cast<const uint8_t*>(rgba);
+    const size_t line = size_t(width) * 4;
+    auto empty = [&](int y) {   // (all zero: its first pixel, and each like the one before)
+        const uint8_t* r = px + size_t(y) * line;
+        return !(r[0] | r[1] | r[2] | r[3]) && std::memcmp(r, r + 4, line - 4) == 0;
+    };
+    std::pair<int, int> rows{0, height};
+    while (rows.first < height && empty(rows.first)) ++rows.first;
+    while (rows.second > rows.first && empty(rows.second - 1)) --rows.second;
+    if (rows.first >= rows.second) rows = {0, 0};
     if (!overlayTex_ || dev_.describe(overlayTex_).width != width || dev_.describe(overlayTex_).height != height) {
         if (overlayTex_) dev_.destroy(overlayTex_);
         gpu::TextureDesc d;
         d.width = width, d.height = height;
         overlayTex_ = dev_.createTexture(d, rgba);
-    } else {
-        dev_.updateTexture(overlayTex_, rgba);
+    } else {   // (those rows, and the ones the last had)
+        std::pair<int, int> send = rows;
+        if (send.second == 0) send = overlayRows_;
+        else if (overlayRows_.second > 0) send = {std::min(send.first, overlayRows_.first), std::max(send.second, overlayRows_.second)};
+        if (send.second > send.first) dev_.updateTexture(overlayTex_, px + size_t(send.first) * line, 0, 0, send.first, width, send.second - send.first);
     }
+    overlayRows_ = rows;
+    if (rows.second == 0) return rows;
     State s;
     s.color = target.color ? dev_.describe(target.color).format : Format::RGBA8;
     s.depth = target.color ? (target.depth ? dev_.describe(target.depth).format : Format::None) : Format::Depth32F;
     s.depthTest = s.depthWrite = false;
     s.blend = Blend::Premultiplied;
     gpu::Pipeline p = pipeline(overlay_, s);
-    if (!p) return;
+    if (!p) return rows;
     gpu::Pass pass;
     pass.color = target.color;
     pass.depth = target.depth;
@@ -3967,6 +4339,7 @@ void SceneRenderer::drawOverlay(const void* rgba, int width, int height, const T
     dev_.texture("uImage", overlayTex_, kClampNearest);
     fullScreen();
     dev_.endPass();
+    return rows;
 }
 
 bool SceneRenderer::bakePage(const Document& doc, int size, const std::vector<BakeBatch>& batches, std::array<std::vector<uint8_t>, 5>& out,
@@ -4018,7 +4391,7 @@ bool SceneRenderer::bakePage(const Document& doc, int size, const std::vector<Ba
             s.depthTest = s.depthWrite = false;
             s.blend = bb.blend ? Blend::Alpha : Blend::None;
             farCut_ = 0;
-            drawSurfaceSide(b, vbo, mat ? *mat : bb.fallback, mat ? bb.material : kNone, cam, Mat4(), 0, 1, Layout::Bake, s);
+            drawSurfaceSide(b, {vbo, {}}, mat ? *mat : bb.fallback, mat ? bb.material : kNone, cam, Mat4(), 0, 1, Layout::Bake, s);
         }
         dev_.endPass();
         dev_.finish();

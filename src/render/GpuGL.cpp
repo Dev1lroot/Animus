@@ -130,6 +130,8 @@ enum : GLenum {
     X(void, PolygonOffset, (GLfloat, GLfloat))                                                                 \
     X(void, LineWidth, (GLfloat))                                                                              \
     X(void, DrawArrays, (GLenum, GLint, GLsizei))                                                              \
+    X(void, DrawArraysInstanced, (GLenum, GLint, GLsizei, GLsizei))                                            \
+    X(void, VertexAttribDivisor, (GLuint, GLuint))                                                             \
     X(void, DrawElementsBaseVertex, (GLenum, GLsizei, GLenum, const void*, GLint))                             \
     X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*))                               \
     X(void, PixelStorei, (GLenum, GLint))                                                                      \
@@ -176,6 +178,7 @@ struct GPipe {
     struct Attr {
         GLint location;
         int floats, offset;
+        bool instance;
     };
     std::vector<Attr> attrs;
     struct Uni {
@@ -293,6 +296,8 @@ public:
         if (count <= 0 || !flush()) return;
         gl_.DrawElementsBaseVertex(topology(), count, GL_UNSIGNED_INT, reinterpret_cast<const void*>(size_t(first) * 4), baseVertex);
     }
+    void instances(Buffer b) override { instances_ = b; }
+    void drawInstanced(int first, int count, int firstInstance, int copies) override;
     bool readPixels(Texture t, std::vector<uint8_t>& rgba, int& width, int& height) override;
     void finish() override { gl_.Finish(); }
 
@@ -321,6 +326,7 @@ private:
     uint32_t next_ = 1;
     GLuint vao_ = 0;
     GPipe* bound_ = nullptr;
+    Buffer instances_;
     bool inPass_ = false;
     int screenW_ = 0, screenH_ = 0;
     int maxSamples_ = 1;
@@ -463,7 +469,7 @@ Pipeline GLDevice::createPipeline(const PipelineDesc& d, std::string& error) {
     }
     for (const VertexAttr& a : d.attrs) {
         const GLint loc = gl_.GetAttribLocation(p.program, a.name.c_str());
-        if (loc >= 0) p.attrs.push_back({loc, a.floats, a.offset});
+        if (loc >= 0) p.attrs.push_back({loc, a.floats, a.offset, a.instance});
     }
     GLint n = 0;
     gl_.GetProgramiv(p.program, GL_ACTIVE_UNIFORMS, &n);
@@ -594,9 +600,27 @@ void GLDevice::vertices(Buffer b, size_t offset) {
     gl_.BindBuffer(GL_ARRAY_BUFFER, it->second.first);
     for (GLuint i = 0; i < 16; ++i) gl_.DisableVertexAttribArray(i);
     for (const GPipe::Attr& a : bound_->attrs) {
+        if (a.instance) continue;   // (drawInstanced's)
         gl_.EnableVertexAttribArray(GLuint(a.location));
+        gl_.VertexAttribDivisor(GLuint(a.location), 0);
         gl_.VertexAttribPointer(GLuint(a.location), a.floats, GL_FLOAT, 0, bound_->desc.stride, reinterpret_cast<const void*>(offset + size_t(a.offset)));
     }
+}
+
+// (OpenGL 3.3 has no first instance: the attributes are read from where it lies)
+void GLDevice::drawInstanced(int first, int count, int firstInstance, int copies) {
+    auto it = bufs_.find(instances_.id);
+    if (count <= 0 || copies <= 0 || it == bufs_.end() || !flush()) return;
+    gl_.BindVertexArray(vao_);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, it->second.first);
+    const size_t from = size_t(firstInstance) * size_t(bound_->desc.instanceStride);
+    for (const GPipe::Attr& a : bound_->attrs) {
+        if (!a.instance) continue;
+        gl_.EnableVertexAttribArray(GLuint(a.location));
+        gl_.VertexAttribDivisor(GLuint(a.location), 1);
+        gl_.VertexAttribPointer(GLuint(a.location), a.floats, GL_FLOAT, 0, bound_->desc.instanceStride, reinterpret_cast<const void*>(from + size_t(a.offset)));
+    }
+    gl_.DrawArraysInstanced(topology(), first, count, copies);
 }
 
 void GLDevice::uniform(const char* name, const float* v, int floats, int count, int first) {

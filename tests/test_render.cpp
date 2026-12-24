@@ -568,6 +568,147 @@ static void runGi(Device& d) {
     CHECK(open > sealed + 30 && open <= outside + 10);   // (a way in: lit, as much as comes in)
 }
 
+// The same few vertices drawn many times, each with its own place: from the first, and from a later one
+static void runInstances(Device& d) {
+    PipelineDesc pd;
+    pd.vertex = "in vec2 aPos;\nin vec2 aAt;\nin vec3 aTint;\nout vec3 vTint;\nvoid main() { vTint = aTint; gl_Position = vec4(aPos * 0.5 + aAt, 0.5, 1.0); }\n";
+    pd.fragment = "in vec3 vTint;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(vTint, 1.0); }\n";
+    pd.attrs = {{"aPos", 2, 0}, {"aAt", 2, 0, true}, {"aTint", 3, 8, true}};
+    pd.stride = 8, pd.instanceStride = 20;
+    pd.cull = Cull::None;
+    std::string err;
+    const Pipeline pipe = d.createPipeline(pd, err);
+    CHECK(pipe);
+    const float quad[] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+    const float each[] = {-0.5f, -0.5f, 1, 0, 0, 0.5f, -0.5f, 0, 1, 0, -0.5f, 0.5f, 0, 0, 1};
+    const Buffer vb = d.createBuffer(quad, sizeof quad), ib = d.createBuffer(each, sizeof each);
+    TextureDesc td;
+    td.width = td.height = 32, td.target = true;
+    Pass p;
+    p.color = d.createTexture(td);
+    td.format = Format::Depth32F;
+    p.depth = d.createTexture(td);
+    for (const int from : {0, 1}) {
+        d.beginPass(p);
+        d.bind(pipe);
+        d.vertices(vb);
+        d.instances(ib);
+        d.drawInstanced(0, 6, from, 3 - from);
+        d.endPass();
+        d.finish();
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        CHECK(d.readPixels(p.color, rgba, w, h) && w == 32);
+        if (rgba.empty()) return;
+        CHECK(near(px(rgba, 32, 8, 8), from ? 0 : 255, 0, 0));
+        CHECK(near(px(rgba, 32, 24, 8), 0, 255, 0));
+        CHECK(near(px(rgba, 32, 8, 24), 0, 0, 255));
+        CHECK(near(px(rgba, 32, 24, 24), 0, 0, 0));
+    }
+    d.destroy(vb), d.destroy(ib), d.destroy(pipe), d.destroy(p.color), d.destroy(p.depth);
+}
+
+// A big mesh's edges, kept on the GPU: a ball of soft edges shows its outline and nothing inside it; its shown ones
+// show; a selected one is blue; hidden ones are left out till asked for. And the overlay's rows.
+static void runEdges(Device& d) {
+    Document doc;
+    Mesh& m = doc.state.mesh;
+    const int segs = 48, rings = 24;
+    std::vector<std::vector<Id>> v(rings + 1);
+    for (int r = 0; r <= rings; ++r)
+        for (int s = 0; s < (r == 0 || r == rings ? 1 : segs); ++s) {
+            const double a = kPi * r / rings, b = 2 * kPi * s / segs;
+            v[r].push_back(m.addVertexRaw(Vec3(std::sin(a) * std::cos(b), std::sin(a) * std::sin(b), std::cos(a))));
+        }
+    for (int r = 0; r < rings; ++r)
+        for (int s = 0; s < segs; ++s) {
+            std::vector<Id> loop;
+            for (Id q : {v[r][s % v[r].size()], v[r + 1][s % v[r + 1].size()], v[r + 1][(s + 1) % v[r + 1].size()], v[r][(s + 1) % v[r].size()]})
+                if (std::find(loop.begin(), loop.end(), q) == loop.end()) loop.push_back(q);
+            Vec3 mid;
+            for (size_t i = 0; i < loop.size(); ++i) m.addEdgeRaw(loop[i], loop[(i + 1) % loop.size()]), mid += m.pos(loop[i]);
+            m.addFaceRaw(loop, {}, mid);
+        }
+    for (Edge& e : m.edges) e.soft = e.smooth = true;
+    m.touch();
+    CHECK(m.edges.size() > 2000);
+    doc.style.showAxes = doc.style.showObjects = doc.style.sky = doc.style.ground = doc.style.antialiasing = false;
+    doc.style.edges = doc.style.profiles = true;
+    doc.style.faceStyle = RenderStyle::HiddenLine;
+    SceneRenderer r(d, nullptr);
+    CHECK(r.initialize());
+    TextureDesc td;
+    td.width = td.height = 128, td.target = true;
+    SceneRenderer::Target t;
+    t.color = d.createTexture(td);
+    td.format = Format::Depth32F;
+    t.depth = d.createTexture(td);
+    Camera cam;
+    cam.setViewport(128, 128);
+    cam.eye = Vec3(6, 0.3, 0.2), cam.target = Vec3();
+    cam.setSceneRadius(Vec3(), 1);
+    // how many pixels are dark, and blue, in the middle of the ball, and over all of the picture
+    auto count = [&](int& darkIn, int& dark, int& blueIn) {
+        r.render(doc, cam, Preview(), 1.0, t);
+        d.finish();
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        darkIn = dark = blueIn = -1;
+        if (!d.readPixels(t.color, rgba, w, h)) return;
+        darkIn = dark = blueIn = 0;
+        double cx, cy, ex, ey;
+        cam.project(Vec3(), cx, cy);
+        cam.project(Vec3(0, 0, 1), ex, ey);
+        const double rad = std::hypot(ex - cx, ey - cy);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const uint8_t* p = px(rgba, w, x, y);
+                const bool in = std::hypot(x + 0.5 - cx, h - y - 0.5 - cy) < rad * 0.8, black = p[0] < 60 && p[1] < 60 && p[2] < 60;
+                dark += black, darkIn += black && in, blueIn += in && p[2] > 200 && p[0] < 60;
+            }
+    };
+    int in = 0, all = 0, blue = 0;
+    count(in, all, blue);
+    std::printf("a soft ball: %d dark pixels, %d inside it\n", all, in);
+    CHECK(in == 0 && all > 100 && blue == 0);   // (its outline alone)
+    Id front = kNone;   // an edge facing the eye
+    for (Id e = 0; e < (Id)m.edges.size(); ++e)
+        if ((m.pos(m.edges[e].v[0]) + m.pos(m.edges[e].v[1])).x > 1.97) front = e;
+    CHECK(front != kNone);
+    m.edges[front].soft = false;
+    m.touch();
+    count(in, all, blue);
+    CHECK(in > 2 && blue == 0);                 // (shown: drawn)
+    doc.selection.edges.insert(front);
+    count(in, all, blue);
+    CHECK(in == 0 && blue > 2);                 // (selected: in blue, not black under it)
+    doc.selection.clear();
+    m.edges[front].hidden = true;
+    m.touch();
+    count(in, all, blue);
+    CHECK(in == 0 && blue == 0);
+    doc.style.edges = doc.style.profiles = false;
+    count(in, all, blue);
+    CHECK(all == 0);
+
+    // the overlay: its rows with anything on them, the last one's gone from the picture
+    std::vector<uint8_t> paint(128 * 128 * 4, 0), rgba;
+    auto dot = [&](int y, uint8_t on) { for (int x = 60; x < 64; ++x) paint[size_t(y * 128 + x) * 4 + 1] = paint[size_t(y * 128 + x) * 4 + 3] = on; };
+    int w = 0, h = 0;
+    for (const int y : {20, 100}) {
+        dot(20, 0), dot(100, 0), dot(y, 255);
+        count(in, all, blue);
+        CHECK(r.drawOverlay(paint.data(), 128, 128, t) == std::make_pair(y, y + 1));
+        d.finish();
+        CHECK(d.readPixels(t.color, rgba, w, h));
+        CHECK(near(px(rgba, 128, 62, 127 - y), 0, 255, 0) && !near(px(rgba, 128, 62, 127 - (120 - y)), 0, 255, 0));
+    }
+    dot(100, 0);
+    CHECK(r.drawOverlay(paint.data(), 128, 128, t) == std::make_pair(0, 0));
+    r.cleanup();
+    d.destroy(t.color), d.destroy(t.depth);
+}
+
 int main() {
     testBleed();
     int ran = 0;
@@ -584,6 +725,8 @@ int main() {
         }
         if (software && d->description().find("llvmpipe") == std::string::npos && ran) continue;   // (the same GPU again)
         run(*d);
+        runInstances(*d);
+        runEdges(*d);
         runScene(*d);
         runGi(*d);
         ++ran;
@@ -612,7 +755,7 @@ int main() {
 #if defined(__linux__)
     {
         std::string err;
-        if (auto d = openGLHeadless(err)) run(*d), runScene(*d), runGi(*d);
+        if (auto d = openGLHeadless(err)) run(*d), runInstances(*d), runEdges(*d), runScene(*d), runGi(*d);
         else std::printf("OpenGL: %s\n", err.c_str());
     }
 #endif

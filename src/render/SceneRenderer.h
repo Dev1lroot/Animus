@@ -114,7 +114,8 @@ public:
 
     // A picture over what render() drew (the program's own overlay: Forma's markers and labels, painted by Qt):
     // RGBA8 with its alpha premultiplied, rows from the top, stretched over the target. Its own pass, in the frame.
-    void drawOverlay(const void* rgba, int width, int height, const Target& target = {});
+    // The rows with anything painted on them (first, past the last; 0, 0: none): only those go to the GPU.
+    std::pair<int, int> drawOverlay(const void* rgba, int width, int height, const Target& target = {});
 
     // the bone whose weights the Bone Weight Paint style shows (kNone: none)
     void setHeatBone(Id b) { heatBone_ = b; }
@@ -194,7 +195,7 @@ public:
 
 private:
     // ---- programs and their pipelines (one per state they are drawn in)
-    enum class Layout : uint8_t { Face, Mask, Bake, Line, Flat, Screen, Position };   // (Position: the faces' positions only)
+    enum class Layout : uint8_t { Face, Mask, Bake, Line, Edge, Flat, Screen, Position };   // (Position: the faces' positions only)
     struct State {
         gpu::Blend blend = gpu::Blend::None;
         bool depthTest = true, depthWrite = true, bias = false;
@@ -237,10 +238,13 @@ private:
         gpu::Texture tex;
         uint64_t revision = 0;
     };
+    struct Geometry {
+        gpu::Buffer vertices, indices;   // (no indices: the batch is a run of the vertices)
+    };
     // A big mesh is drawn in chunks, its faces grouped by where they are (a grid), so a local change (a brush
     // stroke's step: Mesh::LocalChange) builds again only the chunks it touched, and chunks out of view are skipped.
     struct MeshChunk {
-        gpu::Buffer vbo, maskVbo;
+        gpu::Buffer vbo, ibo, maskVbo;   // (the faces' batches are runs of ibo, the masks' of maskVbo's vertices)
         std::vector<Batch> batches;
         std::vector<Id> faces;
         Vec3 fmin, fmax;
@@ -284,6 +288,16 @@ private:
         std::map<Id, std::vector<MaskRegion>> maskRegions;
         std::multimap<int, int> maskFree;   // runs of the index free to be used again: size, first
         int maskIndexDirtyFrom = -1, maskIndexDirtyTo = -1;
+        // Its edges, kept on the GPU (sendEdges): one instance each, in order of what can be drawn of them (EdgeClass),
+        // then by where they are (the chunk of a face they bound), so what is out of view is skipped
+        struct EdgeGroup {
+            Vec3 mn, mx;
+            int first[4] = {}, count[4] = {};   // its edges of each class
+        };
+        gpu::Buffer edges;
+        std::vector<EdgeGroup> edgeGroups;
+        std::vector<Id> oddEdges;   // those of more than two faces (their culling is told on the CPU)
+        uint64_t edgeRevision = 0;  // the geomRevision they were made of
     };
     using Casters = std::vector<std::pair<const MeshGpu*, Mat4>>;
     static double boxDistance(const Vec3& lo, const Vec3& hi, const Mat4& xf, const Vec3& eye);
@@ -294,9 +308,41 @@ private:
     float farCut_ = 0;      // (the batch being drawn: its reach, as uFarCut)
     bool outsideView(const MeshGpu& g, const Mat4& xf, const Mat4& viewProj) const;
     static bool outsideBox(const Vec3& mn, const Vec3& mx, const Mat4& mvp);
+    // what lines and overlays are drawn with (their depth test, writing and blending)
+    struct Over {
+        bool depthTest = true, depthWrite = true, blend = false;
+        gpu::Compare compare = gpu::Compare::LessEqual;
+        float bias = 0;   // polygon offset (overlay faces: -1)
+        bool cullBack = false;
+    };
+    // A mesh's edges are sorted by what they can be: shown and never on the outline (its two faces lie the same way),
+    // shown and maybe on it, soft (drawn only where on it), and neither (hidden, or soft inside a flat face)
+    enum EdgeClass { EdgeFlat, EdgeSharp, EdgeSoft, EdgeUnseen };
+    enum class EdgePass { Normal, Profile, Hidden, Selected };
+    // a mesh with its edges on the GPU, as placed
+    struct EdgeDraw {
+        const MeshGpu* g = nullptr;
+        Mat4 model;
+        Color color;
+        bool active = false;   // (the mesh being edited: its selected edges are drawn apart)
+        bool faded = false;
+    };
     struct EdgeLists {
         std::vector<float> normal, profile, selected, hidden, faded, fadedProfile;
+        std::vector<EdgeDraw> kept;
     };
+    // smaller meshes' edges are gathered into one draw instead (collectEdges): thousands of little components would be
+    // thousands of draws
+    static constexpr size_t kEdgesKept = 512;
+    void sendEdges(MeshGpu& g, const Mesh& m);
+    void drawEdges(const EdgeLists& el, EdgePass pass, bool faded, const RenderStyle& st, const Camera& cam, float width, Dash dash,
+                   double dpr, const Over& o);
+    // which of the active mesh's edges are selected (or lit up by the tool): a texel each, for the edges' shader
+    void sendSelectedEdges(const Mesh& m, const std::set<Id>& selected, const std::set<Id>& lit);
+    gpu::Texture selectedEdges_;
+    uint64_t selectedKey_ = 0;
+    int selectedRows_ = 0;
+    gpu::Buffer edgeCorners_;
 
     // changed: only what lies in that box changed (masksOnly: only faces' masks there, so only their layers are made
     // again)
@@ -319,15 +365,14 @@ private:
     void syncTextures(const Document& doc);
     void drawBackground(const Document& doc, const Camera& cam);
     void drawMeshFaces(const MeshGpu& g, const Document& doc, const Camera& cam, const Mat4& model, float fade);
+    // only: those edges alone
     void collectEdges(const Mesh& m, const Mat4& model, const Document& doc, const Camera& cam, const Preview& preview,
-                      bool active, bool faded, EdgeLists& out, bool solid = false);
-    // what lines and overlays are drawn with (their depth test, writing and blending)
-    struct Over {
-        bool depthTest = true, depthWrite = true, blend = false;
-        gpu::Compare compare = gpu::Compare::LessEqual;
-        float bias = 0;   // polygon offset (overlay faces: -1)
-        bool cullBack = false;
-    };
+                      bool active, bool faded, EdgeLists& out, bool solid = false, const std::vector<Id>* only = nullptr);
+    static Color edgeColor(const RenderStyle& st, bool solid, bool faded);
+    void drawOverlayFaces(gpu::Buffer tris, int corners, const Camera& cam, const Color& c, bool stipple, const Over& o);
+    gpu::Buffer selFaces_;   // the selected (and lit up) faces' triangles
+    uint64_t selFacesKey_ = 0;
+    int selFacesCount_ = 0;
     void drawOverlayFaces(const std::vector<float>& tris, const Camera& cam, const Color& c, bool stipple, const Over& o);
     void drawLines(const std::vector<float>& data, const Camera& cam, float width, Dash dash, double dpr, const Over& o);
     static void pushLine(std::vector<float>& d, const Vec3& a, const Vec3& b, const Color& c);
@@ -341,7 +386,7 @@ private:
     Program* surfaceProgram(const Material& m, Layout layout);
     Program* displaceDepthProgram(const Material& m);
     // one side of a batch with the physically based shader (or the material's own)
-    void drawSurfaceSide(const Batch& b, gpu::Buffer vb, const Material& mat, Id matId, const Camera& cam, const Mat4& model, float fade,
+    void drawSurfaceSide(const Batch& b, const Geometry& at, const Material& mat, Id matId, const Camera& cam, const Mat4& model, float fade,
                          float alpha, Layout layout, const State& st);
     void setShaderProps(const Material& mat, Id matId, bool bindMaps);
     void updateLights(const ModelState& ms);
@@ -354,7 +399,8 @@ private:
     // cards: the surfaces' grass cards cast too, their blades cut out (the near map: they are finer than the far one's texels)
     void drawShadowCasters(gpu::Texture depth, int size, const Mat4& vp, const Casters& casters, bool cards = false);
     // depth only, moved as its material's shader moves it (else the plain depth program); vp: the view's
-    void drawBatchDepth(const Batch& b, gpu::Buffer vb, const Mat4& vp, const Mat4& xf, gpu::Cull cull);
+    void drawBatch(const Batch& b, const Geometry& at);
+    void drawBatchDepth(const Batch& b, const Geometry& at, const Mat4& vp, const Mat4& xf, gpu::Cull cull);
     bool ensureNearShadowMap();
     // radius: how far round the eye it reaches (the soft shadows' reach, or kGrassShadowReach for the grass alone)
     void renderNearShadowMap(const Casters& casters, const Camera& cam, const Vec3& mn, const Vec3& mx, double radius);
@@ -367,7 +413,7 @@ private:
 
     gpu::Device& dev_;
     Decode decode_;
-    Program face_, faceMask_, line_, sky_, flat_, depth_, cardDepth_, ao_, aoBlend_, volume_, overlay_;
+    Program face_, faceMask_, line_, edge_, sky_, flat_, depth_, cardDepth_, ao_, aoBlend_, volume_, overlay_;
     // Light probes (setReflections)
     Program probeSky_, probePack_, probeFilter_;
     struct ProbeSlot {
@@ -420,6 +466,7 @@ private:
     Vec3 boundsMin_, boundsMax_;
     bool boundsAny_ = false;
     gpu::Texture overlayTex_;
+    std::pair<int, int> overlayRows_{0, 0};   // (of the picture it holds: those not empty)
     std::map<std::pair<std::string, int>, std::unique_ptr<Program>> surfaceProgs_;   // by (source, layout); "" the standard
     std::map<std::string, std::string> surfaceLogs_;                               // by source: a shader that does not build
     std::map<std::string, std::vector<ShaderProp>> surfaceProps_;

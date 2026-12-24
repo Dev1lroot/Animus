@@ -196,6 +196,8 @@ public:
     void scissor(int x, int y, int w, int h) override;
     void draw(int first, int count) override;
     void drawIndexed(int first, int count, int baseVertex) override;
+    void instances(Buffer b) override;
+    void drawInstanced(int first, int count, int firstInstance, int copies) override;
     bool readPixels(Texture t, std::vector<uint8_t>& rgba, int& width, int& height) override;
     void finish() override;
 
@@ -1097,18 +1099,19 @@ Pipeline VulkanDevice::createPipeline(const PipelineDesc& d, std::string& error)
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = mods[0], stages[0].pName = "main";
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = mods[1], stages[1].pName = "main";
 
-    VkVertexInputBindingDescription vb{0, uint32_t(std::max(d.stride, 4)), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputBindingDescription vb[2] = {{0, uint32_t(std::max(d.stride, 4)), VK_VERTEX_INPUT_RATE_VERTEX},
+                                                   {1, uint32_t(std::max(d.instanceStride, 4)), VK_VERTEX_INPUT_RATE_INSTANCE}};
     std::vector<VkVertexInputAttributeDescription> attrs;
     for (const VertexAttr& a : d.attrs)
         for (const ShaderInput& in : p.shader.inputs)
             if (in.name == a.name) {
                 static const VkFormat fmts[] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT,
                                                 VK_FORMAT_R32G32B32A32_SFLOAT};
-                attrs.push_back({in.location, 0, fmts[std::clamp(a.floats, 1, 4)], uint32_t(a.offset)});
+                attrs.push_back({in.location, a.instance ? 1u : 0u, fmts[std::clamp(a.floats, 1, 4)], uint32_t(a.offset)});
             }
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = d.attrs.empty() ? 0 : 1;
-    vi.pVertexBindingDescriptions = &vb;
+    vi.vertexBindingDescriptionCount = d.attrs.empty() ? 0 : d.instanceStride > 0 ? 2 : 1;
+    vi.pVertexBindingDescriptions = vb;
     vi.vertexAttributeDescriptionCount = uint32_t(attrs.size());
     vi.pVertexAttributeDescriptions = attrs.data();
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1640,6 +1643,18 @@ void VulkanDevice::draw(int first, int count) {
 void VulkanDevice::drawIndexed(int first, int count, int baseVertex) {
     if (count <= 0 || !flushDraw()) return;
     vkCmdDrawIndexed(frames_[cur_].draw, uint32_t(count), 1, uint32_t(first), baseVertex, 0);
+}
+
+void VulkanDevice::instances(Buffer h) {
+    auto it = bufs_.find(h.id);
+    if (it == bufs_.end() || !inPass_) return;
+    const VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(frames_[cur_].draw, 1, 1, &it->second.buffer, &off);
+}
+
+void VulkanDevice::drawInstanced(int first, int count, int firstInstance, int copies) {
+    if (count <= 0 || copies <= 0 || !flushDraw()) return;
+    vkCmdDraw(frames_[cur_].draw, uint32_t(count), uint32_t(copies), uint32_t(first), uint32_t(firstInstance));
 }
 
 bool VulkanDevice::readPixels(Texture h, std::vector<uint8_t>& rgba, int& width, int& height) {

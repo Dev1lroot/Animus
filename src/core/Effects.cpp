@@ -4,6 +4,8 @@
 #include "Components.h"
 #include "Solids.h"
 #include "Triangulate.h"
+#include "SurfaceMesh.h"
+#include "Wrap.h"
 
 #include <algorithm>
 #include <array>
@@ -2294,7 +2296,9 @@ std::vector<Id> closeHole(Mesh& m, const std::vector<Id>& loop) {
 
 } // namespace
 
-bool effectSolidify(Mesh& m, const std::set<Id>& facesIn, const SolidifyParams& p, EffectResult* out, std::string* error) {
+namespace {
+
+bool repairSolid(Mesh& m, const std::set<Id>& facesIn, const SolidifyParams& p, EffectResult* out, std::string* error) {
     std::set<Id> faces;
     for (Id f : facesIn)
         if (f >= 0 && f < (Id)m.faces.size() && m.faces[f].alive) faces.insert(f);
@@ -2577,6 +2581,258 @@ bool effectSolidify(Mesh& m, const std::set<Id>& facesIn, const SolidifyParams& 
         out->faces.insert(flip.begin(), flip.end());
     }
     return true;
+}
+
+// How many of the faces' edges keep them from being a solid (not two faces on them), and whether any joins them to
+// faces that are not theirs.
+size_t badEdges(const Mesh& m, const std::set<Id>& faces, size_t& edges, bool& joined) {
+    std::vector<char> mine(m.faces.size(), 0), seen(m.edges.size(), 0);
+    for (Id f : faces) mine[f] = 1;
+    size_t bad = 0;
+    edges = 0, joined = false;
+    for (Id f : faces)
+        for (Id e : m.faceEdges(f)) {
+            if (seen[e]) continue;
+            seen[e] = 1, ++edges;
+            int n = 0;
+            for (Id g : m.edgeFaces(e)) n += m.faces[g].alive, joined = joined || (m.faces[g].alive && !mine[g]);
+            bad += n != 2;
+        }
+    return bad;
+}
+
+// Turns the faces the same way round as their neighbours, and each closed piece of them outwards. False: they have no
+// two sides, or hold nothing.
+bool turnOutward(Mesh& m, const std::set<Id>& faces) {
+    std::set<Id> done;
+    double whole = 0;
+    Vec3 mn(1e300, 1e300, 1e300), mx(-1e300, -1e300, -1e300);
+    for (Id f0 : faces) {
+        if (!done.insert(f0).second) continue;
+        std::vector<Id> piece{f0};
+        for (size_t i = 0; i < piece.size(); ++i) {
+            const std::vector<Id> outer = m.faces[piece[i]].outer;
+            std::vector<std::vector<Id>> loops = m.faces[piece[i]].holes;
+            loops.push_back(outer);
+            for (const auto& L : loops)
+                for (size_t k = 0; k < L.size(); ++k) {
+                    const Id a = L[k], b = L[(k + 1) % L.size()], e = m.findEdge(a, b);
+                    if (e == kNone) return false;
+                    const std::vector<Id> round = m.edgeFaces(e);
+                    for (Id g : round) {
+                        if (g == piece[i] || !m.faces[g].alive || !faces.count(g)) continue;
+                        const bool same = m.faceEdgeDirection(g, a, b) == m.faceEdgeDirection(piece[i], a, b);
+                        if (done.insert(g).second) {
+                            if (same) m.reverseFace(g);
+                            piece.push_back(g);
+                        } else if (same) {
+                            return false;
+                        }
+                    }
+                }
+        }
+        double volume = 0;
+        const Vec3 o = m.pos(m.faces[f0].outer[0]);
+        for (Id f : piece)
+            for (const auto& t : faceTriangles(m, f)) volume += (m.pos(t[0]) - o).dot((m.pos(t[1]) - o).cross(m.pos(t[2]) - o)) / 6;
+        if (volume < 0)
+            for (Id f : piece) m.reverseFace(f);
+        whole += std::fabs(volume);
+        for (Id f : piece)
+            for (Id v : m.faces[f].outer)
+                for (int k = 0; k < 3; ++k) mn[k] = std::min(mn[k], m.pos(v)[k]), mx[k] = std::max(mx[k], m.pos(v)[k]);
+    }
+    const double size = (mx - mn).length();
+    return whole > size * size * kTol * 0.1;   // (more than two sheets back to back)
+}
+
+// Makes one closed surface of what is nearly one: faces laid twice over the same corners and those that hang on an edge
+// two others already share go, and what is open then is filled, however large.
+bool completeSolid(Mesh& m, std::set<Id>& faces) {
+    std::vector<Id> loose;
+    auto drop = [&](Id f) {
+        for (Id e : m.faceEdges(f)) loose.push_back(e);
+        m.eraseFace(f);
+        faces.erase(f);
+    };
+    std::set<std::vector<Id>> seen;
+    for (Id f : std::vector<Id>(faces.begin(), faces.end())) {
+        std::vector<Id> corners = m.faceVertices(f);
+        std::sort(corners.begin(), corners.end());
+        if (!seen.insert(corners).second) drop(f);
+    }
+    auto count = [&](Id e) {
+        int n = 0;
+        for (Id g : m.edgeFaces(e)) n += m.faces[g].alive;
+        return n;
+    };
+    for (int round = 0; round < 4; ++round) {
+        // Fins: of the faces on an edge of more than two, the one that hangs most in the air, with the most of its
+        // edges open (what it carried is open then: again).
+        for (bool changed = true; changed;) {
+            changed = false;
+            std::set<Id> crowded;
+            for (Id f : faces)
+                for (Id e : m.faceEdges(f))
+                    if (count(e) > 2) crowded.insert(e);
+            for (Id e : crowded) {
+                if (count(e) <= 2) continue;
+                Id worst = kNone;
+                double most = 0;
+                for (Id g : m.edgeFaces(e)) {
+                    if (!m.faces[g].alive || !faces.count(g)) continue;
+                    const std::vector<Id> es = m.faceEdges(g);
+                    const double open = double(std::count_if(es.begin(), es.end(), [&](Id x) { return count(x) == 1; })) / double(es.size());
+                    if (open > most) most = open, worst = g;
+                }
+                if (worst != kNone) drop(worst), changed = true;
+            }
+        }
+        const std::vector<std::vector<Id>> holes = holeLoops(m, faces);
+        if (holes.empty()) break;
+        for (const auto& loop : holes)
+            for (Id f : closeHole(m, loop)) faces.insert(f);
+    }
+    m.removeEdgesWithoutFaces(loose);
+    m.removeOrphanVertices();
+    size_t edges;
+    bool joined;
+    return !faces.empty() && badEdges(m, faces, edges, joined) == 0 && turnOutward(m, faces);
+}
+
+// The faces are a closed solid, by themselves.
+bool solidFaces(const Mesh& m, const std::set<Id>& faces) {
+    Mesh pm;
+    appendMesh(pm, m, Mat4(), &faces, nullptr, false, nullptr);
+    return isSolid(pm);
+}
+
+// Puts a new skin in the faces' place: each triangle with the material of the face it lies on, the edges between those
+// that bend little soft.
+bool replaceBySkin(Mesh& m, std::set<Id>& faces, const Skin& skin, const std::vector<Id>& source) {
+    const Id common = commonMaterial(m, faces);
+    std::vector<Id> material(skin.tris.size(), common);
+    for (size_t t = 0; t < skin.tris.size(); ++t)
+        if (skin.from[t] >= 0) {
+            const Face& f = m.faces[source[size_t(skin.from[t])]];
+            material[t] = f.front.material != kNone ? f.front.material : f.back.material;
+        }
+    // Edges of nothing go with them (strays an import left among the faces). All there is: from the start again, as
+    // taking a million faces out one by one takes longer than all the rest.
+    bool others = false;
+    for (Id f = 0; f < (Id)m.faces.size(); ++f) others = others || (m.faces[f].alive && !faces.count(f));
+    if (!others) {
+        Mesh fresh;
+        fresh.viewHint = m.viewHint, fresh.groundFacesDown = m.groundFacesDown;
+        fresh.setNextCurve(m.nextCurve());
+        m = std::move(fresh);
+        m.touch();
+    } else {
+        std::vector<Id> loose;
+        for (Id f : faces) {
+            for (Id e : m.faceEdges(f)) loose.push_back(e);
+            m.eraseFace(f);
+        }
+        m.removeEdgesWithoutFaces(loose);
+        m.removeOrphanVertices();
+    }
+    faces.clear();
+    std::vector<Id> at;
+    for (const Vec3& v : skin.verts) at.push_back(m.addVertexRaw(v));
+    m.touch();
+    std::vector<Id> made;
+    for (size_t t = 0; t < skin.tris.size(); ++t) {
+        const auto& T = skin.tris[t];
+        const Id f = m.addFaceRaw({at[T[0]], at[T[1]], at[T[2]]}, {});
+        if (f == kNone) return false;
+        m.faces[f].front.material = m.faces[f].back.material = material[t];
+        made.push_back(f);
+    }
+    faces.insert(made.begin(), made.end());
+    for (Id f : made)
+        for (Id e : m.faceEdges(f)) {
+            const auto& fs = m.edgeFaces(e);
+            if (fs.size() == 2 && m.faces[fs[0]].normal.dot(m.faces[fs[1]].normal) > 0.85) m.edges[e].soft = m.edges[e].smooth = true;
+        }
+    m.touch();
+    return true;
+}
+
+} // namespace
+
+bool effectSolidify(Mesh& m, const std::set<Id>& facesIn, const SolidifyParams& p, EffectResult* out, std::string* error) {
+    std::set<Id> faces;
+    for (Id f : facesIn)
+        if (f >= 0 && f < (Id)m.faces.size() && m.faces[f].alive) faces.insert(f);
+    if (faces.empty()) return emptyError(error);
+    size_t edges = 0;
+    bool joined = false;
+    const size_t bad = badEdges(m, faces, edges, joined);
+    const bool all = p.method == SolidifyParams::Automatic && p.closeHoles && !joined;
+    if (joined && p.method >= SolidifyParams::Wrap) {
+        if (error) *error = "These faces are joined to others: select all of the object, or make it a component first.";
+        return false;
+    }
+    if (p.method == SolidifyParams::Repair || (p.method == SolidifyParams::Automatic && !all)) return repairSolid(m, faces, p, out, error);
+    auto done = [&](const std::set<Id>& made, const char* note, bool limited) {
+        if (out) out->faces = made, out->note = note, out->limited = limited;
+        return true;
+    };
+    // (thousands of edges that don't meet, one in twenty of all: no hole after hole would close that)
+    if (all && !(bad > 2000 && bad > edges / 20)) {
+        Mesh r = m;
+        EffectResult made;
+        if (repairSolid(r, faces, p, &made, nullptr)) {
+            if (solidFaces(r, made.faces)) {
+                m = std::move(r);
+                return done(made.faces, "repaired", false);
+            }
+            if (completeSolid(r, made.faces) && solidFaces(r, made.faces)) {
+                r.touch();
+                m = std::move(r);
+                return done(made.faces, "repaired: holes filled, faces in the way removed", false);
+            }
+        }
+    }
+    std::vector<Tri3> tris;
+    std::vector<Id> source;
+    std::vector<Vec3> points;
+    for (Id f : faces) {
+        for (const auto& t : faceTriangles(m, f)) tris.push_back({m.pos(t[0]), m.pos(t[1]), m.pos(t[2])}), source.push_back(f);
+        for (Id v : m.faceVertices(f)) points.push_back(m.pos(v));
+    }
+    Skin skin;
+    Mesh r;
+    bool limited = false;
+    if (p.method != SolidifyParams::Convex) {
+        WrapParams w;
+        w.detail = std::clamp(p.detail, 16, 600);
+        w.openings = p.closeHoles ? kHoleCells : 0;
+        std::set<Id> made = faces;
+        if (wrapTriangles(tris, w, skin, &limited) && closedSkin(skin) && replaceBySkin(r = m, made, skin, source) && solidFaces(r, made)) {
+            m = std::move(r);
+            return done(made, "rebuilt as one closed skin", limited);
+        }
+    }
+    std::set<Id> made = faces;
+    if (convexSkin(points, skin) && replaceBySkin(r = m, made, skin, source) && solidFaces(r, made)) {
+        // (flat sides of it as one face each, where that keeps it closed)
+        Mesh flat = r;
+        EffectResult joinedFlat;
+        std::vector<Id> loose;
+        for (Id f : made)
+            for (Id e : flat.faceEdges(f)) loose.push_back(e);
+        if (effectDetriangulate(flat, made, DetriangulateParams{0.01, false, 30}, &joinedFlat) && solidFaces(flat, joinedFlat.faces)) {
+            flat.removeEdgesWithoutFaces(loose);
+            flat.removeOrphanVertices();
+            flat.touch();
+            r = std::move(flat), made = joinedFlat.faces;
+        }
+        m = std::move(r);
+        return done(made, "replaced by its convex hull", false);
+    }
+    if (error) *error = "There is nothing here to make a solid of.";
+    return false;
 }
 
 // ---------------------------------------------------------------------------
