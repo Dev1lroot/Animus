@@ -892,6 +892,25 @@ double solidVolume(const Mesh& m) {
     return signedVolume(tris);
 }
 
+bool solidMoment(const Mesh& m, const Vec3& onAxis, const Vec3& axis, double& volume, double& moment) {
+    volume = moment = 0;
+    Mesh c = m;
+    std::vector<Tri> tris;
+    if (!orientSolid(c, &tris, nullptr)) return false;
+    // tetrahedra from a point of the axis: over one, the integral of |r|^2 is V/20 (sum |v|^2 + |sum v|^2)
+    auto across = [&](const Vec3& p) {
+        const Vec3 r = p - onAxis;
+        return r - axis * r.dot(axis);
+    };
+    for (const Tri& t : tris) {
+        const double v = (t[0] - onAxis).dot((t[1] - onAxis).cross(t[2] - onAxis)) / 6;
+        const Vec3 a = across(t[0]), b = across(t[1]), d = across(t[2]);
+        volume += v;
+        moment += v / 20 * (a.length2() + b.length2() + d.length2() + (a + b + d).length2());
+    }
+    return volume > 0;
+}
+
 bool booleanMeshes(const Mesh& a, const Mesh& b, BoolOp op, Mesh& out, std::string* error) {
     out = Mesh();
     Boolean bo(a, b);

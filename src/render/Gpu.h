@@ -126,6 +126,9 @@ struct Pass {
     // the screen (resolveScreen)
     Texture resolve;
     bool resolveScreen = false;
+    // with resolve: the multisampled depth's first sample, written into this one (its size and format, one sample):
+    // for whoever draws on over the picture, hidden by what is in it
+    Texture resolveDepth;
 };
 
 class Device {

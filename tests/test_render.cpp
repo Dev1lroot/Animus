@@ -36,6 +36,47 @@ static bool near(const uint8_t* p, int r, int g, int b, int tol = 6) {
     return std::abs(p[0] - r) <= tol && std::abs(p[1] - g) <= tol && std::abs(p[2] - b) <= tol;
 }
 
+// a depth texture's texels as colours: red where nothing nearer than 0 (never written, after a clear to 0), blue where
+// it is clear (1), green in between
+static bool depthSeen(Device& d, gpu::Texture depth, int side, std::vector<uint8_t>& rgba) {
+    TextureDesc td;
+    td.width = td.height = side, td.target = true;
+    const gpu::Texture out = d.createTexture(td);
+    PipelineDesc pd;
+    pd.vertex = "in vec2 aPos;\nvoid main() { gl_Position = vec4(aPos, 0.5, 1.0); }\n";
+    pd.fragment = "uniform sampler2D uD;\nout vec4 fragColor;\nvoid main() { float z = texelFetch(uD, ivec2(gl_FragCoord.xy), 0).r;\n"
+                  "fragColor = vec4(z <= 0.0 ? 1.0 : 0.0, z > 0.0 && z < 1.0 ? 1.0 : 0.0, z >= 1.0 ? 1.0 : 0.0, 1.0); }\n";
+    pd.attrs = {{"aPos", 2, 0}};
+    pd.stride = 8;
+    pd.cull = Cull::None;
+    pd.depthTest = pd.depthWrite = false;
+    pd.depth = Format::None;
+    std::string err;
+    const Pipeline pipe = d.createPipeline(pd, err);
+    if (!pipe) return std::fprintf(stderr, "%s\n", err.c_str()), false;
+    const float all[] = {-1, -1, 3, -1, -1, 3};
+    const Buffer vb = d.createBuffer(all, sizeof all);
+    Pass p;
+    p.color = out;
+    d.beginPass(p);
+    d.bind(pipe);
+    d.vertices(vb);
+    d.texture("uD", depth, {Filter::Nearest, Wrap::Clamp});
+    d.draw(0, 3);
+    d.endPass();
+    d.finish();
+    int w = 0, h = 0;
+    const bool ok = d.readPixels(out, rgba, w, h) && w == side && h == side;
+    d.destroy(vb), d.destroy(pipe), d.destroy(out);
+    return ok;
+}
+static void clearDepth(Device& d, gpu::Texture depth, float to) {
+    Pass p;
+    p.depth = depth, p.clearDepthTo = to;
+    d.beginPass(p);
+    d.endPass();
+}
+
 static void run(Device& d) {
     std::printf("%s\n", d.description().c_str());
     std::string err;
@@ -149,7 +190,8 @@ static void run(Device& d) {
         const Pipeline sp = d.createPipeline(sd, err);
         CHECK(sp);
         Pass mp;
-        mp.color = mc, mp.depth = mdp, mp.resolve = color;
+        mp.color = mc, mp.depth = mdp, mp.resolve = color, mp.resolveDepth = depth;
+        clearDepth(d, depth, 0);
         mp.clear[0] = mp.clear[1] = mp.clear[2] = 0, mp.clear[3] = 1;
         d.beginPass(mp);
         d.bind(sp);
@@ -165,6 +207,9 @@ static void run(Device& d) {
         }
         std::printf("multisampled: %d of the edge's pixels in between, %d white\n", between, white);
         CHECK(between >= 16 && white > 300);
+        std::vector<uint8_t> z;   // (its depth with it: the triangle's, clear beside it)
+        CHECK(depthSeen(d, depth, 32, z));
+        if (z.size() == 32 * 32 * 4) CHECK(near(px(z, 32, 4, 4), 0, 255, 0) && near(px(z, 32, 28, 28), 0, 0, 255));
         d.destroy(sp);
         d.destroy(mc);
         d.destroy(mdp);
@@ -284,6 +329,17 @@ static void runScene(Device& d) {
     CHECK(top[0] > 180 && top[1] > 180 && top[2] > 180);              // (the hazy horizon above it)
     const uint8_t* ground = px(rgba, 96, 4, 4);
     CHECK(ground[0] > 60 && std::abs(ground[0] - ground[1]) < 40);     // (the ground below: not red)
+
+    for (const bool smooth : {false, true}) {   // the target's depth, antialiased or not: what a host draws after is hidden by it
+        const bool was = doc.style.antialiasing;
+        doc.style.antialiasing = smooth;
+        clearDepth(d, t.depth, 0);
+        std::vector<uint8_t> z;
+        CHECK(shot(rgba));
+        CHECK(depthSeen(d, t.depth, 96, z));
+        if (z.size() == 96 * 96 * 4) CHECK(near(px(z, 96, 48, 48), 0, 255, 0) && near(px(z, 96, 48, 94), 0, 0, 255));
+        doc.style.antialiasing = was;
+    }
 
     {   // looking at the sun: its disc in the middle; then Game Mode's soft shadows: the box's shadow on the ground
         const Camera was = cam;

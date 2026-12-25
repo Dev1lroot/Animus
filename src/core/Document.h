@@ -262,6 +262,7 @@ public:
     RenderStyle style;
     Units units;
     std::string filePath;
+    std::shared_ptr<const void> seal;   // how its file is protected: the program's own (Forma: io/SceneCrypt.h); null: not
     bool modified = false;
     uint64_t materialsRevision = 1;
     Id currentMaterial = kNone; // paint bucket material (kNone = default)

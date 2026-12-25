@@ -548,8 +548,10 @@ void GLDevice::endPass() {
         const TextureDesc d = describe(pass_.color);
         GLuint to = 0;
         int tw = d.width, th = d.height;
+        GLbitfield what = GL_COLOR_BUFFER_BIT;
         if (pass_.resolve) {
-            to = fbo(pass_.resolve, {}, 0);
+            to = fbo(pass_.resolve, pass_.resolveDepth, 0);
+            if (pass_.depth && pass_.resolveDepth) what |= GL_DEPTH_BUFFER_BIT;
             const TextureDesc r = describe(pass_.resolve);
             tw = r.width, th = r.height;
         } else {
@@ -559,7 +561,7 @@ void GLDevice::endPass() {
         gl_.Disable(GL_SCISSOR_TEST);
         gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, passFbo_);
         gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
-        if (tw == d.width && th == d.height) gl_.BlitFramebuffer(0, 0, d.width, d.height, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (tw == d.width && th == d.height) gl_.BlitFramebuffer(0, 0, d.width, d.height, 0, 0, tw, th, what, GL_NEAREST);
         gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
     }
     inPass_ = false;

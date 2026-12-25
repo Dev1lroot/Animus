@@ -1266,6 +1266,15 @@ void VulkanDevice::beginPass(const Pass& p) {
         da.loadOp = p.clearDepth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         da.clearValue.depthStencil.depth = p.clearDepthTo;
+        if (d->desc.samples > 1 && p.resolveDepth) {   // (its first sample: the one way every device has)
+            Tex& r = texs_.at(p.resolveDepth.id);
+            if (r.desc.target && r.desc.samples == 1 && r.desc.width == d->desc.width && r.desc.height == d->desc.height && r.format == d->format) {
+                transition(cmd, r, VK_IMAGE_LAYOUT_GENERAL);
+                da.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                da.resolveImageView = r.desc.layers > 0 ? r.layerViews.at(0) : r.attachView;
+                da.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            }
+        }
     }
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {uint32_t(passW_), uint32_t(passH_)}};

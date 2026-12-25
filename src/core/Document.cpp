@@ -297,6 +297,7 @@ void Document::reset() {
     state = ModelState();
     selection.clear();
     filePath.clear();
+    seal.reset();
     modified = false;
     currentMaterial = kNone;
     ++materialsRevision;

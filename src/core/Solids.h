@@ -33,6 +33,9 @@ bool isSolid(const Mesh& m, std::string* why = nullptr);
 bool isSolidCached(const Mesh& m);
 // Enclosed volume of a solid (model units cubed), 0 if it is not a solid.
 double solidVolume(const Mesh& m);
+// Its second moment of volume about a line (metres to the fifth: times a density, its moment of inertia), the axis a
+// unit vector; volume too. False if it is not a solid.
+bool solidMoment(const Mesh& m, const Vec3& onAxis, const Vec3& axis, double& volume, double& moment);
 
 enum class BoolOp { Union, Intersect, Difference };
 

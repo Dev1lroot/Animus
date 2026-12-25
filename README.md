@@ -7,6 +7,8 @@ other, because both run the same code underneath: Forma's tools and Spatia's wor
 - **`src/core`** is the geometry kernel, with no Qt. It covers meshes (a B-rep with face inference), triangulation,
   booleans and solids, components and their animation, skeletons, baking, materials and their node graphs, terrain,
   effects, primitives, the walker and Game Mode's rigid bodies.
+- **`src/core/Mechanism.h`** simulates machines for engineering (gears, springs, cams, latches, screwed joints): double precision,
+  its own implicit solver, not Jolt. **`src/core/Ballistics.h`** is flight through the air with drag.
 - **`src/physics`** is the physics engine (`PhysicsEngine`), on Jolt Physics. Bodies fall, roll, slide, bounce and are
   knocked; kinematic bodies are moved from outside. It also handles rolling resistance, water and a world without
   end. It steps at a fixed rate on a pool of threads, either way up (Spatia: Y; Forma: Z). Spatia's host runs every

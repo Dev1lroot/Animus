@@ -4119,7 +4119,7 @@ void SceneRenderer::render(const Document& doc, const Camera& cam, const Preview
     pass.depth = target.depth;
     if (multi) {
         pass.color = msColor_, pass.depth = msDepth_;
-        pass.resolve = target.color;
+        pass.resolve = target.color, pass.resolveDepth = target.depth;   // (the depth too: Spatia draws on over it)
         pass.resolveScreen = !target.color;
     }
     pass.clear[0] = st.background.r, pass.clear[1] = st.background.g, pass.clear[2] = st.background.b, pass.clear[3] = 1;
